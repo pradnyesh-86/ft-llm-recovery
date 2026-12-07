@@ -1,0 +1,9 @@
+# Secret-scanner configuration: default rules, plus one allowlist entry for a known false positive.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA-256 pins of the public Qwen3-0.6B model files, not credentials"
+condition = "AND"
+paths = ['''experiments/aws_k8s/guest/image/service\.py''']
+regexes = ['''^[0-9a-f]{64}$''']

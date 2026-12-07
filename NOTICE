@@ -1,0 +1,8 @@
+ft-llm-recovery
+Copyright 2026 pradnyesh-86
+
+coordinator/llm-d-router-recovery.patch modifies llm-d-router (https://github.com/llm-d/llm-d-router),
+Copyright The llm-d Authors, licensed under the Apache License 2.0. Applied to commit
+647ca7cacd74de4fcc94b4717b72161de0f683b9, it changes cmd/coordinator/main.go,
+pkg/coordinator/pipeline/builder/builder.go and pkg/coordinator/steps/decode.go, and adds the
+recovery, protection and audit files under cmd/coordinator and pkg/coordinator.

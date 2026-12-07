@@ -1,0 +1,5 @@
+{
+  "k3s_url": "https://github.com/k3s-io/k3s/releases/download/v1.37.2%2Bk3s1/k3s",
+  "k3s_sha256": "sha256:265b3ee6a3198ef14033c63ef46cbb32370d83795199fb6d1b01f21575eddbda",
+  "base": "docker.io/library/python@sha256:2986c55feb36e6cae00fa1fefb454283e4b33f35e75ff8bdd123b134130be301"
+}

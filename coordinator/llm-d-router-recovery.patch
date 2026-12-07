@@ -1,0 +1,4590 @@
+diff --git a/cmd/coordinator/main.go b/cmd/coordinator/main.go
+index c5f7bc49..e329325e 100644
+--- a/cmd/coordinator/main.go
++++ b/cmd/coordinator/main.go
+@@ -45,6 +45,7 @@ import (
+ 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+ 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
+ 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
+ )
+ 
+ // metricsShutdownTimeout bounds the Prometheus /metrics server's shutdown.
+@@ -63,6 +64,9 @@ var errMetricsTLS = errors.New("metrics TLS")
+ 
+ func main() {
+ 	configPath := pflag.String("config", "config/coordinator/coordinator.yaml", "path to configuration file")
++	recoveryWorkers := pflag.String("experimental-recompute-workers", "", "Opt in to experimental decode-only recompute recovery using an operator-owned static worker JSON manifest. Trust depends on file ownership and network placement; this does not authenticate Pods or discover workers. Empty disables recovery.")
++	recoveryAudit := pflag.String("experimental-recompute-audit", "", "Opt in to private token-ID audit evidence for experimental recompute recovery. Requires --experimental-recompute-workers and a new absolute regular-file destination; bounded to 4 MiB and 32768 records. Empty disables audit. Public experiment tokens only.")
++	recoveryStall := pflag.Duration("experimental-recovery-attempt-stall", 0, "Per-attempt stall bound for experimental recovery (no accepted token for this long fails the attempt over). Must cover worst-case prefill. Requires --experimental-recompute-workers. Zero keeps the default (10s); allowed range 1s..10m.")
+ 	metricsPort := pflag.Int("metrics-port", 0, "port for the Prometheus /metrics endpoint. Non-positive disables the endpoint. Overrides server.metrics_port (default 9090).")
+ 	metricsCertDir := pflag.String("metrics-cert-dir", "", "Directory with tls.crt and tls.key for the metrics endpoint. Empty serves metrics over plain HTTP. Independent of --secure-serving and --cert-path, which apply to the serving listener. Overrides server.metrics_cert_dir.")
+ 	secureServing := pflag.Bool("secure-serving", true, "Serve the listener over TLS. Overrides server.secure_serving.")
+@@ -89,6 +93,33 @@ func main() {
+ 	for _, key := range cfg.DeprecatedKeys {
+ 		log.Info("config key is deprecated and ignored", "key", key)
+ 	}
++	if err := bootstrapRecovery(cfg, *recoveryWorkers); err != nil {
++		log.Error(err, "failed to bootstrap experimental recompute recovery")
++		os.Exit(1)
++	}
++
++	if *recoveryStall != 0 {
++		if *recoveryWorkers == "" {
++			log.Error(errors.New("requires --experimental-recompute-workers"), "invalid --experimental-recovery-attempt-stall")
++			os.Exit(1)
++		}
++		if err := steps.SetRecoveryAttemptStall(*recoveryStall); err != nil {
++			log.Error(err, "invalid --experimental-recovery-attempt-stall")
++			os.Exit(1)
++		}
++		log.Info("experimental recovery attempt stall bound", "stall", steps.RecoveryAttemptStall().String())
++	}
++
++	closeAudit, err := bootstrapRecoveryAudit(cfg, *recoveryAudit)
++	if err != nil {
++		log.Error(err, "failed to bootstrap experimental recovery audit")
++		os.Exit(1)
++	}
++	defer func() {
++		if err := closeAudit(); err != nil {
++			log.Error(err, "failed to close experimental recovery audit")
++		}
++	}()
+ 
+ 	// CLI -v wins over config log_level.
+ 	if vFlag := pflag.CommandLine.Lookup("v"); vFlag != nil && !vFlag.Changed {
+diff --git a/cmd/coordinator/recovery_audit_http_test.go b/cmd/coordinator/recovery_audit_http_test.go
+new file mode 100644
+index 00000000..074398e3
+--- /dev/null
++++ b/cmd/coordinator/recovery_audit_http_test.go
+@@ -0,0 +1,275 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package main
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/protection"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
++	"github.com/stretchr/testify/require"
++)
++
++// This exercises bootstrap -> builder -> Serve, rather than a trace-only mock.
++func TestRecoveryAuditServingRecovery(t *testing.T) {
++	first, second := make(chan map[string]any, 1), make(chan map[string]any, 1)
++	owners := make(chan protection.Owner, 2)
++	var registry *steps.RecoveryRegistry
++	backend := func(ch chan map[string]any, prompt, ids []int, finish any, done bool) *httptest.Server {
++		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			var body map[string]any
++			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
++				t.Error(err)
++				return
++			}
++			ch <- body
++			w.Header().Set("Content-Type", "text/event-stream")
++			if done {
++				w.(http.Flusher).Flush()
++				old := <-owners
++				<-owners
++				callbackCtx, cancel := context.WithTimeout(r.Context(), time.Second)
++				defer cancel()
++				if err := registry.Accept(callbackCtx, old, []byte(`{"choices":[{"index":0,"text":"STALE-PRIVATE","token_ids":[999]}]}`)); !errors.Is(err, protection.ErrStaleOwner) {
++					t.Errorf("stale callback error = %v", err)
++				}
++			}
++			frame := map[string]any{"id": "secret-engine-id", "object": "text_completion", "choices": []any{map[string]any{"index": 0, "text": "PRIVATE-TEXT", "token_ids": ids, "prompt_token_ids": prompt, "finish_reason": finish, "stop_reason": nil}}}
++			b, _ := json.Marshal(frame)
++			fmt.Fprintf(w, "data: %s\n\n", b)
++			if done {
++				fmt.Fprint(w, "data: [DONE]\n\n")
++			}
++		}))
++	}
++	a := backend(first, []int{1, 2}, []int{11}, nil, false)
++	defer a.Close()
++	b := backend(second, []int{1, 2, 11}, []int{12, 13}, "length", true)
++	defer b.Close()
++	cfg := bootstrapConfig()
++	manifest := writeWorkerManifest(t, fmt.Sprintf(`{"workers":[{"pod_uid":"pod-a","endpoint":%q},{"pod_uid":"pod-b","endpoint":%q}]}`, a.URL, b.URL))
++	require.NoError(t, bootstrapRecovery(cfg, manifest))
++	registry = cfg.Pipeline.Steps[0].Params[steps.ParamRecoveryRegistry].(*steps.RecoveryRegistry)
++	registry.ObserveAttempt = func(owner protection.Owner) { owners <- owner }
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	closeAudit, err := bootstrapRecoveryAudit(cfg, path)
++	require.NoError(t, err)
++	defer closeAudit()
++	address := auditServing(t, cfg, a.URL)
++	resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(address+"/v1/completions", "application/json", strings.NewReader(`{"model":"private-model","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	output, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	require.Equal(t, 200, resp.StatusCode)
++	require.Equal(t, 1, strings.Count(string(output), "[DONE]"))
++	require.NotContains(t, string(output), `"error"`)
++	var logical string
++	var observed []int
++	for _, line := range strings.Split(string(output), "\n") {
++		if !strings.HasPrefix(line, "data: {") {
++			continue
++		}
++		var f struct {
++			ID      string `json:"id"`
++			Choices []struct {
++				IDs []int `json:"token_ids"`
++			} `json:"choices"`
++		}
++		require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &f))
++		if logical == "" {
++			logical = f.ID
++		}
++		require.Equal(t, logical, f.ID)
++		observed = append(observed, f.Choices[0].IDs...)
++	}
++	require.Equal(t, []int{11, 12, 13}, observed)
++	reg := cfg.Pipeline.Steps[0].Params[steps.ParamRecoveryRegistry].(*steps.RecoveryRegistry)
++	require.Eventually(t, func() bool { return reg.ActiveRequests() == 0 }, time.Second, time.Millisecond)
++	require.NoError(t, closeAudit())
++	raw, err := os.ReadFile(path)
++	require.NoError(t, err)
++	for _, forbidden := range []string{"PRIVATE-TEXT", "private-model", "secret-engine-id", a.URL, b.URL, "endpoint", "body", "error"} {
++		require.NotContains(t, string(raw), forbidden)
++	}
++	info, err := os.Stat(path)
++	require.NoError(t, err)
++	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
++	var events []map[string]any
++	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
++	for scanner.Scan() {
++		var event map[string]any
++		require.NoError(t, json.Unmarshal(scanner.Bytes(), &event))
++		events = append(events, event)
++	}
++	require.NoError(t, scanner.Err())
++	var names []string
++	var accepted []int
++	var attempts []map[string]any
++	for i, event := range events {
++		require.Equal(t, float64(i+1), event["seq"])
++		require.Equal(t, float64(1), event["schema_version"])
++		require.Equal(t, logical, event["logical_id"])
++		require.NotZero(t, event["time_unix_nano"])
++		names = append(names, event["event"].(string))
++		if event["event"] == "upstream_request" {
++			attempts = append(attempts, event)
++		}
++		if event["event"] == "accepted" {
++			for _, id := range event["token_ids"].([]any) {
++				accepted = append(accepted, int(id.(float64)))
++			}
++		}
++	}
++	require.Equal(t, []string{"request", "upstream_request", "upstream_response", "accepted", "attempt_failed", "fence", "upstream_request", "upstream_response", "stale_rejected", "accepted", "final"}, names)
++	require.Equal(t, float64(1), events[8]["epoch"])
++	require.Equal(t, float64(2), events[8]["current_epoch"])
++	require.Equal(t, float64(1), events[8]["accepted_count"])
++	require.NotContains(t, string(raw), "STALE-PRIVATE")
++	require.Equal(t, observed, accepted)
++	require.Len(t, attempts, 2)
++	require.Equal(t, (<-first)["prompt"], attempts[0]["prompt_ids"])
++	replacement := <-second
++	require.Equal(t, replacement["prompt"], attempts[1]["prompt_ids"])
++	require.Equal(t, replacement["max_tokens"], attempts[1]["remaining_budget"])
++	require.Equal(t, "pod-a", attempts[0]["pod_uid"])
++	require.Equal(t, "pod-b", attempts[1]["pod_uid"])
++	require.Equal(t, float64(1), attempts[0]["epoch"])
++	require.Equal(t, float64(2), attempts[1]["epoch"])
++	require.Equal(t, attempts[0]["epoch"], events[5]["epoch"])
++	require.Equal(t, "upstream_stream", events[4]["reason"])
++	require.Equal(t, "complete", events[len(events)-1]["result"])
++	require.Equal(t, float64(3), events[len(events)-1]["accepted_count"])
++	t.Logf("FAKE-BACKEND ONLY: observed logical_id=%s token_ids=%v; actual audit JSONL:\n%s", logical, observed, raw)
++}
++
++func TestRecoveryAuditDisabledServing(t *testing.T) {
++	requests := make(chan map[string]any, 1)
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body map[string]any
++		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
++			t.Error(err)
++			return
++		}
++		requests <- body
++		w.Header().Set("Content-Type", "text/event-stream")
++		fmt.Fprint(w, "data: {\"id\":\"ordinary-proxy-id\",\"choices\":[{\"text\":\"PUBLIC\"}]}\n\ndata: [DONE]\n\n")
++	}))
++	defer backend.Close()
++	cfg := bootstrapConfig()
++	require.NoError(t, bootstrapRecovery(cfg, ""))
++	closeAudit, err := bootstrapRecoveryAudit(cfg, "")
++	require.NoError(t, err)
++	defer closeAudit()
++	address := auditServing(t, cfg, backend.URL)
++	resp, err := (&http.Client{Timeout: time.Second}).Post(address+"/v1/completions", "application/json", strings.NewReader(`{"model":"public","prompt":"public text prompt","stream":true,"max_tokens":2}`))
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	data, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	require.Equal(t, 200, resp.StatusCode)
++	require.Contains(t, string(data), "ordinary-proxy-id")
++	upstream := <-requests
++	require.Equal(t, "public text prompt", upstream["prompt"])
++	require.NotContains(t, upstream, "return_token_ids")
++	require.Nil(t, cfg.Pipeline.Steps[0].Params)
++}
++
++func TestRecoveryAuditServingCancellation(t *testing.T) {
++	backendCanceled := make(chan struct{})
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"text\":\"PUBLIC\",\"token_ids\":[11],\"prompt_token_ids\":[1,2]}]}\n\n")
++		w.(http.Flusher).Flush()
++		<-r.Context().Done()
++		close(backendCanceled)
++	}))
++	defer backend.Close()
++	cfg := bootstrapConfig()
++	require.NoError(t, bootstrapRecovery(cfg, writeWorkerManifest(t, fmt.Sprintf(`{"workers":[{"pod_uid":"a","endpoint":%q}]}`, backend.URL))))
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	closeAudit, err := bootstrapRecoveryAudit(cfg, path)
++	require.NoError(t, err)
++	defer closeAudit()
++	address := auditServing(t, cfg, backend.URL)
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address+"/v1/completions", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++	require.NoError(t, err)
++	req.Header.Set("Content-Type", "application/json")
++	resp, err := http.DefaultClient.Do(req)
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	scanner := bufio.NewScanner(resp.Body)
++	require.True(t, scanner.Scan())
++	require.Contains(t, scanner.Text(), `"token_ids":[11]`)
++	cancel()
++	require.NoError(t, resp.Body.Close())
++	select {
++	case <-backendCanceled:
++	case <-time.After(time.Second):
++		t.Fatal("upstream did not cancel")
++	}
++	reg := cfg.Pipeline.Steps[0].Params[steps.ParamRecoveryRegistry].(*steps.RecoveryRegistry)
++	require.Eventually(t, func() bool { return reg.ActiveRequests() == 0 }, time.Second, time.Millisecond)
++	raw, err := os.ReadFile(path)
++	require.NoError(t, err)
++	require.Contains(t, string(raw), `"result":"canceled"`)
++	require.NotContains(t, string(raw), `"result":"complete"`)
++	require.NotContains(t, string(raw), "PUBLIC")
++}
++
++func auditServing(t *testing.T, cfg *config.Config, address string) string {
++	t.Helper()
++	gw := gateway.New(config.GatewayConfig{Address: address, Timeout: time.Second})
++	p, err := builder.Build(cfg, gw)
++	require.NoError(t, err)
++	srv, err := server.New(config.ServerConfig{ReadTimeout: time.Second}, p, gw)
++	require.NoError(t, err)
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	done := make(chan error, 1)
++	go func() { done <- srv.Serve(context.Background(), listener) }()
++	t.Cleanup(func() {
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		defer cancel()
++		require.NoError(t, srv.Shutdown(ctx))
++		select {
++		case <-done:
++		case <-ctx.Done():
++			t.Error("server shutdown timeout")
++		}
++	})
++	return "http://" + listener.Addr().String()
++}
+diff --git a/cmd/coordinator/recovery_audit_test.go b/cmd/coordinator/recovery_audit_test.go
+new file mode 100644
+index 00000000..e7f599ed
+--- /dev/null
++++ b/cmd/coordinator/recovery_audit_test.go
+@@ -0,0 +1,83 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package main
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
++	"github.com/stretchr/testify/require"
++)
++
++func TestRecoveryAuditCLIProcess(t *testing.T) {
++	if os.Getenv("RECOVERY_AUDIT_HELPER") != "1" {
++		return
++	}
++	os.Args = []string{os.Args[0], "--config", os.Getenv("RECOVERY_BOOTSTRAP_CONFIG"), "--experimental-recompute-workers", os.Getenv("RECOVERY_BOOTSTRAP_MANIFEST"), "--experimental-recompute-audit", os.Getenv("RECOVERY_AUDIT_PATH")}
++	main()
++	os.Exit(0)
++}
++
++func TestRecoveryAuditCLIStartup(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	manifest := writeWorkerManifest(t, `{"workers":[{"pod_uid":"pod-a","endpoint":"http://127.0.0.1:1"}]}`)
++	// Stop at an invalid listener after the real audit flag is processed.
++	cmd := recoveryCLI(t, "not-a-listen-address", manifest, "")
++	cmd.Args = []string{os.Args[0], "-test.run=^TestRecoveryAuditCLIProcess$"}
++	cmd.Env = append(cmd.Env, "RECOVERY_AUDIT_HELPER=1", "RECOVERY_AUDIT_PATH="+path)
++	output, err := cmd.CombinedOutput()
++	require.Error(t, err)
++	require.Contains(t, string(output), "starting coordinator")
++	data, err := os.ReadFile(path)
++	require.NoError(t, err)
++	require.Empty(t, data)
++	info, err := os.Stat(path)
++	require.NoError(t, err)
++	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
++}
++
++func TestRecoveryAuditBootstrapDisabledAndGuards(t *testing.T) {
++	cfg := bootstrapConfig()
++	closeAudit, err := bootstrapRecoveryAudit(cfg, "")
++	require.NoError(t, err)
++	require.NoError(t, closeAudit())
++	require.Nil(t, cfg.Pipeline.Steps[0].Params)
++	path := filepath.Join(t.TempDir(), "disabled.jsonl")
++	_, err = bootstrapRecoveryAudit(cfg, path)
++	require.Error(t, err)
++	_, err = os.Stat(path)
++	require.True(t, os.IsNotExist(err))
++	manifest := writeWorkerManifest(t, `{"workers":[{"pod_uid":"a","endpoint":"http://127.0.0.1:1"}]}`)
++	require.NoError(t, bootstrapRecovery(cfg, manifest))
++	registry := cfg.Pipeline.Steps[0].Params[steps.ParamRecoveryRegistry].(*steps.RecoveryRegistry)
++	closeAudit, err = bootstrapRecoveryAudit(cfg, "")
++	require.NoError(t, err)
++	require.NoError(t, closeAudit())
++	require.Nil(t, registry.Audit)
++	// Existing destinations must be refused without touching their contents.
++	require.NoError(t, os.WriteFile(path, []byte("keep-private"), 0600))
++	_, err = bootstrapRecoveryAudit(cfg, path)
++	require.Error(t, err)
++	require.NotContains(t, err.Error(), path)
++	got, err := os.ReadFile(path)
++	require.NoError(t, err)
++	require.True(t, bytes.Equal([]byte("keep-private"), got))
++	require.Nil(t, registry.Audit)
++}
+diff --git a/cmd/coordinator/recovery_bootstrap.go b/cmd/coordinator/recovery_bootstrap.go
+new file mode 100644
+index 00000000..9dc3aefe
+--- /dev/null
++++ b/cmd/coordinator/recovery_bootstrap.go
+@@ -0,0 +1,198 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/url"
++	"os"
++	"strconv"
++	"strings"
++	"syscall"
++	"unicode"
++	"unicode/utf8"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
++)
++
++// bootstrapRecovery configures the CLI-only experimental recovery dependency.
++func bootstrapRecovery(cfg *config.Config, manifestPath string) error {
++	for _, s := range cfg.Pipeline.Steps {
++		if _, exists := s.Params[steps.ParamRecoveryRegistry]; exists {
++			return errors.New("recovery_registry cannot be supplied by configuration")
++		}
++		if value, exists := s.Params[steps.ParamRecomputeRecovery]; exists {
++			enabled, ok := value.(bool)
++			if !ok || (enabled && manifestPath == "") {
++				return errors.New("recompute recovery requires an explicit experimental worker manifest")
++			}
++		}
++	}
++	if manifestPath == "" {
++		return nil
++	}
++	if len(cfg.Pipeline.Steps) != 1 || cfg.Pipeline.Steps[0].Type != steps.DecodeStepName || !cfg.Pipeline.UseOpenAIFormat {
++		return errors.New("experimental recovery requires one decode-only OpenAI-format pipeline")
++	}
++	if value, exists := cfg.Pipeline.Steps[0].Params[steps.ParamForceStream]; exists && value != false {
++		return errors.New("experimental recovery is incompatible with force_stream")
++	}
++	bad := errors.New("invalid experimental recovery worker manifest")
++	// A FIFO must not block startup before the regular-file check.
++	f, err := os.OpenFile(manifestPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
++	if err != nil {
++		return bad
++	}
++	defer f.Close()
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() {
++		return bad
++	}
++	// Bound both allocation and parsing, including whitespace.
++	data, err := io.ReadAll(io.LimitReader(f, 16385))
++	if err != nil || len(data) > 16384 {
++		return bad
++	}
++	workers, err := parseRecoveryWorkers(data)
++	if err != nil {
++		return bad
++	}
++	registry, err := steps.NewRecoveryRegistry(workers)
++	if err != nil {
++		return bad
++	}
++	params := cfg.Pipeline.Steps[0].Params
++	if params == nil {
++		params = make(map[string]any)
++	}
++	params[steps.ParamRecomputeRecovery] = true
++	params[steps.ParamRecoveryRegistry] = registry
++	cfg.Pipeline.Steps[0].Params = params
++	return nil
++}
++
++// bootstrapRecoveryAudit leaves audit output disabled unless explicitly selected.
++func bootstrapRecoveryAudit(cfg *config.Config, path string) (func() error, error) {
++	noop := func() error { return nil }
++	if path == "" {
++		return noop, nil
++	}
++	bad := errors.New("experimental recovery audit requires explicit recompute recovery")
++	if len(cfg.Pipeline.Steps) != 1 {
++		return nil, bad
++	}
++	params := cfg.Pipeline.Steps[0].Params
++	registry, ok := params[steps.ParamRecoveryRegistry].(*steps.RecoveryRegistry)
++	if !ok || registry == nil || params[steps.ParamRecomputeRecovery] != true {
++		return nil, bad
++	}
++	audit, err := steps.NewRecoveryAudit(path)
++	if err != nil {
++		return nil, err
++	}
++	registry.Audit = audit
++	return audit.Close, nil
++}
++
++// Token parsing enforces exact keys and rejects duplicates without permissive
++// encoding/json struct-field matching or last-value-wins map decoding.
++func parseRecoveryWorkers(data []byte) ([]steps.RecoveryWorker, error) {
++	bad := errors.New("invalid worker manifest")
++	if !utf8.Valid(data) {
++		return nil, bad
++	}
++	d := json.NewDecoder(bytes.NewReader(data))
++	token := func(want any) bool { got, err := d.Token(); return err == nil && got == want }
++	if !token(json.Delim('{')) || !token("workers") || !token(json.Delim('[')) {
++		return nil, bad
++	}
++	var workers []steps.RecoveryWorker
++	identities, endpoints := map[string]bool{}, map[string]bool{}
++	for d.More() {
++		if len(workers) == 2 || !token(json.Delim('{')) {
++			return nil, bad
++		}
++		fields := map[string]string{}
++		for d.More() {
++			key, err := d.Token()
++			if err != nil {
++				return nil, bad
++			}
++			name, ok := key.(string)
++			if !ok || (name != "pod_uid" && name != "endpoint") {
++				return nil, bad
++			}
++			if _, exists := fields[name]; exists {
++				return nil, bad
++			}
++			var value string
++			if d.Decode(&value) != nil {
++				return nil, bad
++			}
++			fields[name] = value
++		}
++		if !token(json.Delim('}')) || len(fields) != 2 {
++			return nil, bad
++		}
++		id := fields["pod_uid"]
++		endpoint, err := recoveryEndpoint(fields["endpoint"])
++		if err != nil || id == "" || strings.IndexFunc(id, unicode.IsSpace) >= 0 || identities[id] || endpoints[endpoint] {
++			return nil, bad
++		}
++		identities[id], endpoints[endpoint] = true, true
++		workers = append(workers, steps.RecoveryWorker{PodUID: id, Endpoint: endpoint})
++	}
++	if len(workers) == 0 || !token(json.Delim(']')) || !token(json.Delim('}')) {
++		return nil, bad
++	}
++	if _, err := d.Token(); err != io.EOF {
++		return nil, bad
++	}
++	return workers, nil
++}
++
++func recoveryEndpoint(raw string) (string, error) {
++	bad := errors.New("invalid worker endpoint")
++	u, err := url.Parse(raw)
++	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") || u.Opaque != "" || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
++		return "", bad
++	}
++	port := u.Port()
++	if port == "" {
++		if strings.HasSuffix(u.Host, ":") {
++			return "", bad
++		}
++		port = "80"
++		if u.Scheme == "https" {
++			port = "443"
++		}
++	}
++	n, err := strconv.Atoi(port)
++	if err != nil || n < 1 || n > 65535 {
++		return "", bad
++	}
++	host := strings.ToLower(u.Hostname())
++	if ip := net.ParseIP(host); ip != nil {
++		host = ip.String()
++	}
++	return u.Scheme + "://" + net.JoinHostPort(host, strconv.Itoa(n)), nil
++}
+diff --git a/cmd/coordinator/recovery_bootstrap_http_test.go b/cmd/coordinator/recovery_bootstrap_http_test.go
+new file mode 100644
+index 00000000..600fc289
+--- /dev/null
++++ b/cmd/coordinator/recovery_bootstrap_http_test.go
+@@ -0,0 +1,171 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package main
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// The subprocess exercises main's real flag parsing and startup ordering.
++func TestRecoveryBootstrapCLIProcess(t *testing.T) {
++	if os.Getenv("RECOVERY_BOOTSTRAP_HELPER") != "1" {
++		return
++	}
++	os.Args = []string{os.Args[0], "--config", os.Getenv("RECOVERY_BOOTSTRAP_CONFIG"), "--experimental-recompute-workers", os.Getenv("RECOVERY_BOOTSTRAP_MANIFEST")}
++	main()
++	os.Exit(0)
++}
++
++func recoveryCLI(t *testing.T, address, manifest, params string) *exec.Cmd {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "coordinator.yaml")
++	data := fmt.Sprintf("server:\n  listen_addr: %q\n  metrics_port: 0\n  secure_serving: false\n  shutdown_timeout: 1s\ngateway:\n  address: http://127.0.0.1:1\npipeline:\n  use_openai_format: true\n  steps:\n    - type: decode\n%s", address, params)
++	require.NoError(t, os.WriteFile(path, []byte(data), 0600))
++	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
++	t.Cleanup(cancel)
++	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRecoveryBootstrapCLIProcess$")
++	cmd.Env = append(os.Environ(), "RECOVERY_BOOTSTRAP_HELPER=1", "RECOVERY_BOOTSTRAP_CONFIG="+path, "RECOVERY_BOOTSTRAP_MANIFEST="+manifest)
++	return cmd
++}
++
++func TestRecoveryBootstrapCLIFailsBeforeListening(t *testing.T) {
++	for _, tc := range []struct{ name, manifest, params, want string }{
++		{"invalid", `{"workers":[],"secret":"do-not-log"}`, "", "invalid experimental recovery worker manifest"},
++		{"yaml-enabled", "", "      params:\n        recompute_recovery: true\n", "requires an explicit experimental worker manifest"},
++		{"yaml-registry", "", "      params:\n        recovery_registry: {}\n", "recovery_registry cannot be supplied"},
++		{"yaml-registry-null", "", "      params:\n        recovery_registry: null\n", "recovery_registry cannot be supplied"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			blocker, err := net.Listen("tcp", "127.0.0.1:0")
++			require.NoError(t, err)
++			defer blocker.Close()
++			manifest := ""
++			if tc.manifest != "" {
++				manifest = writeWorkerManifest(t, tc.manifest)
++			}
++			output, err := recoveryCLI(t, blocker.Addr().String(), manifest, tc.params).CombinedOutput()
++			require.Error(t, err)
++			require.Contains(t, string(output), tc.want)
++			require.NotContains(t, string(output), "starting coordinator")
++			require.NotContains(t, string(output), "do-not-log")
++		})
++	}
++}
++
++func TestRecoveryBootstrapCLIRejectsFIFO(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "workers.fifo")
++	require.NoError(t, syscall.Mkfifo(path, 0600))
++	output, err := recoveryCLI(t, "127.0.0.1:0", path, "").CombinedOutput()
++	require.Error(t, err)
++	require.Contains(t, string(output), "invalid experimental recovery worker manifest")
++	require.NotContains(t, string(output), "starting coordinator")
++}
++
++func TestRecoveryBootstrapCLIHTTPRecovery(t *testing.T) {
++	first := make(chan map[string]any, 1)
++	second := make(chan map[string]any, 1)
++	backend := func(ch chan map[string]any, text string, ids, prompt []int, finish any, done bool) *httptest.Server {
++		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			var body map[string]any
++			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
++				t.Error(err)
++				w.WriteHeader(400)
++				return
++			}
++			ch <- body
++			if r.URL.Path != "/v1/completions" {
++				t.Errorf("unexpected backend path %s", r.URL.Path)
++			}
++			w.Header().Set("Content-Type", "text/event-stream")
++			frame := map[string]any{"id": "backend", "object": "text_completion", "choices": []any{map[string]any{"index": 0, "text": text, "token_ids": ids, "prompt_token_ids": prompt, "finish_reason": finish, "stop_reason": nil}}}
++			b, _ := json.Marshal(frame)
++			fmt.Fprintf(w, "data: %s\n\n", b)
++			w.(http.Flusher).Flush()
++			if done {
++				fmt.Fprint(w, "data: [DONE]\n\n")
++			}
++		}))
++	}
++	a := backend(first, "a", []int{11}, []int{1, 2}, nil, false)
++	defer a.Close()
++	b := backend(second, "bc", []int{12, 13}, []int{1, 2, 11}, "length", true)
++	defer b.Close()
++	manifest := writeWorkerManifest(t, fmt.Sprintf(`{"workers":[{"pod_uid":"a","endpoint":%q},{"pod_uid":"b","endpoint":%q}]}`, a.URL, b.URL))
++	lis, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	address := lis.Addr().String()
++	require.NoError(t, lis.Close())
++	cmd := recoveryCLI(t, address, manifest, "")
++	var output bytes.Buffer
++	cmd.Stdout = &output
++	cmd.Stderr = &output
++	require.NoError(t, cmd.Start())
++	waited := make(chan error, 1)
++	go func() { waited <- cmd.Wait() }()
++	t.Cleanup(func() {
++		_ = cmd.Process.Signal(os.Interrupt)
++		select {
++		case err := <-waited:
++			require.NoError(t, err, "CLI output: %s", output.String())
++		case <-time.After(3 * time.Second):
++			_ = cmd.Process.Kill()
++			t.Error("CLI did not terminate")
++		}
++	})
++	waitForHealthz(t, address, 3*time.Second)
++	client := &http.Client{Timeout: 3 * time.Second}
++	resp, err := client.Post("http://"+address+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	body, err := io.ReadAll(resp.Body)
++	require.NoError(t, err)
++	require.Equal(t, 200, resp.StatusCode)
++	require.Contains(t, string(body), `"text":"a"`)
++	require.Contains(t, string(body), `"text":"bc"`)
++	require.NotContains(t, string(body), `"error"`)
++	require.Equal(t, 1, strings.Count(string(body), "[DONE]"))
++	select {
++	case initial := <-first:
++		require.Equal(t, []any{float64(1), float64(2)}, initial["prompt"])
++	case <-time.After(time.Second):
++		t.Fatal("initial backend not called")
++	}
++	select {
++	case retry := <-second:
++		require.Equal(t, []any{float64(1), float64(2), float64(11)}, retry["prompt"])
++		require.Equal(t, float64(2), retry["max_tokens"])
++		require.Equal(t, true, retry["return_token_ids"])
++	case <-time.After(time.Second):
++		t.Fatal("replacement not called after truncated stream")
++	}
++}
+diff --git a/cmd/coordinator/recovery_bootstrap_test.go b/cmd/coordinator/recovery_bootstrap_test.go
+new file mode 100644
+index 00000000..7600f7d7
+--- /dev/null
++++ b/cmd/coordinator/recovery_bootstrap_test.go
+@@ -0,0 +1,129 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package main
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
++)
++
++func bootstrapConfig() *config.Config {
++	return &config.Config{Pipeline: config.PipelineConfig{UseOpenAIFormat: true, Steps: []config.StepConfig{{Type: steps.DecodeStepName}}}}
++}
++
++func writeWorkerManifest(t *testing.T, data string) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "workers.json")
++	require.NoError(t, os.WriteFile(path, []byte(data), 0600))
++	return path
++}
++
++func TestBootstrapRecoveryOptIn(t *testing.T) {
++	cfg := bootstrapConfig()
++	require.NoError(t, bootstrapRecovery(cfg, ""))
++	require.Nil(t, cfg.Pipeline.Steps[0].Params, "disabled default must not mutate params")
++	path := writeWorkerManifest(t, `{"workers":[{"pod_uid":"pod-a","endpoint":"http://127.0.0.1:8001"}]}`)
++	require.NoError(t, bootstrapRecovery(cfg, path))
++	require.Equal(t, true, cfg.Pipeline.Steps[0].Params[steps.ParamRecomputeRecovery])
++	registry, ok := cfg.Pipeline.Steps[0].Params[steps.ParamRecoveryRegistry].(*steps.RecoveryRegistry)
++	require.True(t, ok)
++	require.NotNil(t, registry)
++}
++
++func TestBootstrapRecoveryRejectsManifest(t *testing.T) {
++	valid := `{"workers":[{"pod_uid":"pod-a","endpoint":"http://127.0.0.1:8001"}]}`
++	cases := map[string]string{
++		"unknown":        strings.Replace(valid, `"workers":`, `"secret":"do-not-log","workers":`, 1),
++		"worker-unknown": strings.Replace(valid, `"pod_uid":`, `"secret":"do-not-log","pod_uid":`, 1),
++		"case":           strings.Replace(valid, "pod_uid", "Pod_UID", 1),
++		"duplicate-key":  strings.Replace(valid, `"pod_uid":"pod-a"`, `"pod_uid":"ignored","pod_uid":"pod-a"`, 1),
++		"trailing":       valid + ` {}`, "malformed": `{`, "empty": ``, "null": `null`, "zero": `{"workers":[]}`,
++		"invalid-utf8":       strings.Replace(valid, "pod-a", string([]byte{255}), 1),
++		"too-many":           `{"workers":[{"pod_uid":"a","endpoint":"http://a"},{"pod_uid":"b","endpoint":"http://b"},{"pod_uid":"c","endpoint":"http://c"}]}`,
++		"duplicate-identity": `{"workers":[{"pod_uid":"a","endpoint":"http://a"},{"pod_uid":"a","endpoint":"http://b"}]}`,
++		"duplicate-endpoint": `{"workers":[{"pod_uid":"a","endpoint":"http://LOCALHOST:80/"},{"pod_uid":"b","endpoint":"http://localhost"}]}`,
++		"oversize":           valid + strings.Repeat(" ", 16384),
++	}
++	for _, id := range []string{"", " ", " a", "a\n"} {
++		b, _ := json.Marshal(id)
++		cases["identity-"+id] = strings.Replace(valid, `"pod-a"`, string(b), 1)
++	}
++	for _, endpoint := range []string{"http://::1", "http://[not-ip]", "http://user:do-not-log@localhost", "http://localhost?", "http://localhost?key=do-not-log", "http://localhost#", "http://localhost#fragment", "http://localhost/v1", "http://localhost/%2f", "ftp://localhost", "http://:80", "http://localhost:0", "http://localhost:65536", "http://localhost:"} {
++		cases["endpoint-"+endpoint] = strings.Replace(valid, "http://127.0.0.1:8001", endpoint, 1)
++	}
++	for name, data := range cases {
++		t.Run(name, func(t *testing.T) {
++			cfg := bootstrapConfig()
++			err := bootstrapRecovery(cfg, writeWorkerManifest(t, data))
++			require.Error(t, err)
++			require.NotContains(t, fmt.Sprint(err), "do-not-log")
++			require.Nil(t, cfg.Pipeline.Steps[0].Params, "failed bootstrap must not mutate configuration")
++		})
++	}
++	t.Run("missing-file", func(t *testing.T) {
++		require.Error(t, bootstrapRecovery(bootstrapConfig(), filepath.Join(t.TempDir(), "missing")))
++	})
++}
++
++func TestBootstrapRecoveryGuards(t *testing.T) {
++	path := writeWorkerManifest(t, `{"workers":[{"pod_uid":"a","endpoint":"http://localhost"}]}`)
++	for _, manifest := range []string{"", path} {
++		for _, value := range []map[string]any{
++			{steps.ParamRecoveryRegistry: nil}, {steps.ParamRecoveryRegistry: map[string]any{}},
++			{steps.ParamRecomputeRecovery: true}, {steps.ParamRecomputeRecovery: "true"},
++		} {
++			t.Run(fmt.Sprint(manifest != "", value), func(t *testing.T) {
++				cfg := bootstrapConfig()
++				cfg.Pipeline.Steps[0].Params = value
++				if value[steps.ParamRecomputeRecovery] == true && manifest != "" {
++					require.NoError(t, bootstrapRecovery(cfg, manifest))
++					return
++				}
++				require.Error(t, bootstrapRecovery(cfg, manifest))
++				require.Equal(t, value, cfg.Pipeline.Steps[0].Params)
++			})
++		}
++	}
++	for _, pipeline := range []config.PipelineConfig{
++		{UseOpenAIFormat: true},
++		{UseOpenAIFormat: true, Steps: []config.StepConfig{{Type: "conditional-decode"}}},
++		{UseOpenAIFormat: true, Steps: []config.StepConfig{{Type: "async-broker"}, {Type: "decode"}}},
++		{UseOpenAIFormat: true, Steps: []config.StepConfig{{Type: "decode"}, {Type: "decode"}}},
++		{UseOpenAIFormat: false, Steps: []config.StepConfig{{Type: "decode"}}},
++		{UseOpenAIFormat: true, Steps: []config.StepConfig{{Type: "decode", Params: map[string]any{steps.ParamForceStream: true}}}},
++	} {
++		t.Run(fmt.Sprint(pipeline), func(t *testing.T) {
++			cfg := &config.Config{Pipeline: pipeline}
++			require.Error(t, bootstrapRecovery(cfg, path))
++			require.Equal(t, pipeline, cfg.Pipeline)
++		})
++	}
++	cfg := bootstrapConfig()
++	cfg.Pipeline.Steps[0].Params = map[string]any{steps.ParamRecomputeRecovery: false, "keep": "value"}
++	require.NoError(t, bootstrapRecovery(cfg, ""))
++	require.NoError(t, bootstrapRecovery(cfg, path))
++	require.Equal(t, "value", cfg.Pipeline.Steps[0].Params["keep"])
++}
+diff --git a/pkg/coordinator/pipeline/builder/builder.go b/pkg/coordinator/pipeline/builder/builder.go
+index b6954c8b..2e3d4a87 100644
+--- a/pkg/coordinator/pipeline/builder/builder.go
++++ b/pkg/coordinator/pipeline/builder/builder.go
+@@ -37,6 +37,13 @@ import (
+ // that only the render step produces, so both require a render step in the
+ // pipeline.
+ func validatePipeline(p config.PipelineConfig) error {
++	for _, s := range p.Steps {
++		if enabled, _ := s.Params[steps.ParamRecomputeRecovery].(bool); enabled {
++			if s.Type != steps.DecodeStepName || len(p.Steps) != 1 {
++				return fmt.Errorf("recompute recovery requires a decode-only pipeline")
++			}
++		}
++	}
+ 	hasRender := false
+ 	for i, s := range p.Steps {
+ 		if s.Type == asyncbroker.StepName && i > 0 {
+diff --git a/pkg/coordinator/protection/README.md b/pkg/coordinator/protection/README.md
+new file mode 100644
+index 00000000..57497a69
+--- /dev/null
++++ b/pkg/coordinator/protection/README.md
+@@ -0,0 +1,67 @@
++# Coordinator ownership guard
++
++Status: coordinator ownership library used by the default-off experimental Decode recovery branch with a trusted Go-injected registry. Production registration/bootstrap and Kubernetes KV-event integration are not implemented.
++
++## Contract and use
++
++1. A trusted coordinator caller authenticates a Pod UID and calls `Register`
++   for each process registration, including restoration or same-Pod restart.
++   Carry the returned `Membership` on subsequent notifications. A repeated
++   registration is a replacement, not an idempotent retry.
++2. Call `Assign` before admitting/routing a request. Carry its complete `Owner`
++   through the attempt. A draining member rejects new assignments; existing
++   attempts may finish or publish.
++3. Use `WithOwner` for a bounded local routing decision, KV-event mutation, or
++   checkpoint publication. A separate `Check` followed by a mutation has a
++   check/use race. Never perform network or engine calls under `WithOwner`.
++4. Use `Commit` for zero-based sequence acceptance. Retain token IDs and
++   serialize actual client delivery in a separate stream owner. This library
++   does not implement client writes or ambiguous-write recovery.
++5. Carry the observed `Membership` on `Fail` and the observed `Owner` on
++   `Fence`. Never reconstruct either from a Pod UID or request ID alone. Fence
++   a live attempt before assigning a replacement. Failed/re-registered members
++   invalidate their attempts and permit direct replacement.
++6. `End` terminates a current attempt's request. Request IDs and incarnation
++   counters remain in memory to prevent reuse. No garbage-collection protocol
++   or durable coordinator epoch is implemented.
++
++For checkpoint publication, the caller must verify complete holder bytes and
++coverage before recording the publication under `WithOwner`. Eligibility of a
++previously committed independent copy must use the holder/checkpoint contract
++in `doc.go`; it must not call the producer liveness guard. The test's synthetic
++metadata map demonstrates this separation, not real checkpoint validation.
++
++The API assumes trusted, non-Byzantine callers and one surviving coordinator.
++Identity values are comparable identifiers, not secret capabilities. There is
++no Kubernetes client, failure detector, registration transport, connector, KV
++storage, budget policy, or recovery planner in this package.
++
++## Source boundary examined
++
++The pinned baseline is `647ca7cacd74de4fcc94b4717b72161de0f683b9`.
++`pipeline.RequestContext` carries `RequestID`, connector metadata, and a
++`ResponseWriter`; `steps.DecodeStep.Execute` dispatches Decode work. These
++are the serving context for the experimental branch in `steps/recovery.go`.
++Its fake-backend HTTP tests do not authenticate live worker membership or
++integrate actual KV-event attribution. No `pkg/coordinator/core` package exists
++in this baseline.
++
++## Local checks without dependency resolution
++
++Run from the isolated checkout. The SDK is intentionally invoked with automatic
++selection disabled; the root module requires Go 1.27.4 and is not built here.
++
++```sh
++GO=go
++GOTOOLCHAIN=local GO111MODULE=off "$GO" test -count=1 -v -timeout=60s ./pkg/coordinator/protection
++GOTOOLCHAIN=local GO111MODULE=off "$GO" test -race -count=20 -shuffle=1701 -timeout=120s ./pkg/coordinator/protection
++GOTOOLCHAIN=local GO111MODULE=off "$GO" vet ./pkg/coordinator/protection
++GOTOOLCHAIN=local GO111MODULE=off "$GO" test -run '^ExampleGuard$' -v ./pkg/coordinator/protection
++```
++
++The example replays a synthetic same-Pod replacement and stale-old-boot trace.
++Concurrency checks exercise competing registrations, competing assignments,
++duplicate commits, publication/registration serialization, and mixed delayed
++callbacks during failure and drain. The shuffle seed controls test order;
++Go runtime scheduling is not deterministic. Race-detector success is bounded
++test evidence, not a proof of all executions.
+diff --git a/pkg/coordinator/protection/concurrency_test.go b/pkg/coordinator/protection/concurrency_test.go
+new file mode 100644
+index 00000000..ac249d49
+--- /dev/null
++++ b/pkg/coordinator/protection/concurrency_test.go
+@@ -0,0 +1,281 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package protection
++
++import (
++	"errors"
++	"fmt"
++	"sort"
++	"sync"
++	"sync/atomic"
++	"testing"
++)
++
++func TestConcurrentRegistrationsIssueUniqueIncarnations(t *testing.T) {
++	var g Guard
++	const workers = 64
++	results := make(chan Membership, workers)
++	var wg sync.WaitGroup
++	for i := 0; i < workers; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			m, err := g.Register("pod-a")
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			results <- m
++		}()
++	}
++	wg.Wait()
++	close(results)
++	var memberships []Membership
++	for m := range results {
++		memberships = append(memberships, m)
++	}
++	if len(memberships) != workers {
++		t.Fatalf("registration count = %d, want %d", len(memberships), workers)
++	}
++	sort.Slice(memberships, func(i, j int) bool {
++		return memberships[i].Incarnation < memberships[j].Incarnation
++	})
++	for i, m := range memberships {
++		if m.Incarnation != uint64(i+1) {
++			t.Fatal("concurrent registrations must issue unique increasing incarnations")
++		}
++		if i == workers-1 {
++			wantError(t, g.CheckMember(m), nil)
++		} else {
++			wantError(t, g.CheckMember(m), ErrStaleMembership)
++		}
++	}
++}
++
++func TestConcurrentAssignmentsHaveSingleOwner(t *testing.T) {
++	var g Guard
++	members := []Membership{register(t, &g, "pod-a"), register(t, &g, "pod-b")}
++	const workers = 64
++	results := make(chan Owner, workers)
++	start := make(chan struct{})
++	var wg sync.WaitGroup
++	for i := 0; i < workers; i++ {
++		wg.Add(1)
++		go func(m Membership) {
++			defer wg.Done()
++			<-start
++			owner, err := g.Assign("request-a", m)
++			if err == nil {
++				results <- owner
++			} else if !errors.Is(err, ErrAttemptActive) {
++				t.Errorf("concurrent assignment: %v", err)
++			}
++		}(members[i%len(members)])
++	}
++	close(start)
++	wg.Wait()
++	close(results)
++	count := 0
++	for owner := range results {
++		count++
++		wantError(t, g.Check(owner), nil)
++	}
++	if count != 1 {
++		t.Fatalf("active owners = %d, want 1", count)
++	}
++}
++
++func TestConcurrentDuplicateCommitsAcceptOnePosition(t *testing.T) {
++	var g Guard
++	m := register(t, &g, "pod-a")
++	owner := assign(t, &g, "request-a", m)
++	var accepted atomic.Int32
++	var wg sync.WaitGroup
++	start := make(chan struct{})
++	for i := 0; i < 64; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			<-start
++			err := g.Commit(owner, 0)
++			if err == nil {
++				accepted.Add(1)
++			} else if !errors.Is(err, ErrOutOfOrder) {
++				t.Errorf("duplicate commit: %v", err)
++			}
++		}()
++	}
++	close(start)
++	wg.Wait()
++	if accepted.Load() != 1 {
++		t.Fatalf("accepted commits = %d, want 1", accepted.Load())
++	}
++	wantError(t, g.Commit(owner, 1), nil)
++}
++
++func TestPublicationCompletesBeforeConcurrentRegistration(t *testing.T) {
++	var g Guard
++	m := register(t, &g, "pod-a")
++	owner := assign(t, &g, "request-a", m)
++	entered := make(chan struct{})
++	release := make(chan struct{})
++	effectResult := make(chan error, 1)
++	var published atomic.Bool
++	go func() {
++		effectResult <- g.WithOwner(owner, func() error {
++			close(entered)
++			<-release
++			published.Store(true)
++			return nil
++		})
++	}()
++	<-entered
++	registrationStarted := make(chan struct{})
++	registrationResult := make(chan error, 1)
++	go func() {
++		close(registrationStarted)
++		_, err := g.Register("pod-a")
++		if err == nil && !published.Load() {
++			err = errors.New("registration overtook an admitted publication mutation")
++		}
++		registrationResult <- err
++	}()
++	<-registrationStarted
++	close(release)
++	wantError(t, <-effectResult, nil)
++	wantError(t, <-registrationResult, nil)
++	called := false
++	wantError(t, g.WithOwner(owner, func() error { called = true; return nil }), ErrStaleOwner)
++	if called {
++		t.Fatal("publication after registration must be rejected")
++	}
++}
++
++func TestMixedConcurrencyRejectsDelayedOldBootMutations(t *testing.T) {
++	var g Guard
++	const lanes = 12
++	const rounds = 48
++	var wg sync.WaitGroup
++	for lane := 0; lane < lanes; lane++ {
++		wg.Add(1)
++		go func(lane int) {
++			defer wg.Done()
++			pod := fmt.Sprintf("pod-%d", lane)
++			request := fmt.Sprintf("request-%d", lane)
++			var lastEpoch uint64
++			var position uint64
++			for round := 0; round < rounds; round++ {
++				m, err := g.Register(pod)
++				if err != nil {
++					t.Error(err)
++					return
++				}
++				old, err := g.Assign(request, m)
++				if err != nil {
++					t.Error(err)
++					return
++				}
++				if old.Epoch <= lastEpoch {
++					t.Error("attempt epoch regressed")
++					return
++				}
++				lastEpoch = old.Epoch
++				if err := g.Commit(old, position); err != nil {
++					t.Error(err)
++					return
++				}
++				position++
++				var freshMember Membership
++				if round%2 == 0 {
++					if err := g.Fail(m); err != nil {
++						t.Error(err)
++						return
++					}
++					freshMember, err = g.Register(pod)
++				} else {
++					if err := g.Drain(m); err != nil {
++						t.Error(err)
++						return
++					}
++					_, admissionErr := g.Assign(request+"-drain", m)
++					if !errors.Is(admissionErr, ErrDraining) {
++						t.Errorf("drain admission: %v", admissionErr)
++						return
++					}
++					freshMember, err = g.Register(pod)
++				}
++				if err != nil {
++					t.Error(err)
++					return
++				}
++				fresh, err := g.Assign(request, freshMember)
++				if err != nil {
++					t.Error(err)
++					return
++				}
++				if fresh.Epoch <= lastEpoch {
++					t.Error("replacement epoch regressed")
++					return
++				}
++				lastEpoch = fresh.Epoch
++				var callbacks sync.WaitGroup
++				for duplicate := 0; duplicate < 4; duplicate++ {
++					callbacks.Add(1)
++					go func() {
++						defer callbacks.Done()
++						expectConcurrentError(t, g.Fail(m), ErrStaleMembership)
++						expectConcurrentError(t, g.Drain(m), ErrStaleMembership)
++						expectConcurrentError(t, g.Fence(old), ErrStaleOwner)
++						expectConcurrentError(t, g.Check(old), ErrStaleOwner)
++						expectConcurrentError(t, g.End(old), ErrStaleOwner)
++						expectConcurrentError(t, g.Commit(old, position), ErrStaleOwner)
++						err := g.WithOwner(old, func() error {
++							t.Error("stale callback executed")
++							return nil
++						})
++						expectConcurrentError(t, err, ErrStaleOwner)
++					}()
++				}
++				if err := g.Commit(fresh, position); err != nil {
++					t.Error(err)
++				}
++				callbacks.Wait()
++				position++
++				if err := g.Check(fresh); err != nil {
++					t.Error(err)
++					return
++				}
++				if round == rounds-1 {
++					if err := g.End(fresh); err != nil {
++						t.Error(err)
++					}
++				} else if err := g.Fence(fresh); err != nil {
++					t.Error(err)
++					return
++				}
++			}
++		}(lane)
++	}
++	wg.Wait()
++}
++
++func expectConcurrentError(t *testing.T, got, want error) {
++	t.Helper()
++	if !errors.Is(got, want) {
++		t.Errorf("error = %v, want %v", got, want)
++	}
++}
+diff --git a/pkg/coordinator/protection/doc.go b/pkg/coordinator/protection/doc.go
+new file mode 100644
+index 00000000..bdc5e212
+--- /dev/null
++++ b/pkg/coordinator/protection/doc.go
+@@ -0,0 +1,30 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Package protection provides an in-memory coordinator ownership boundary.
++// The experimental decode recovery path calls this package with a trusted,
++// injected worker registry. Kubernetes and engine KV-event paths do not call it.
++//
++// Checkpoint publication requires current ownership. Eligibility of an already
++// committed independent copy is a separate caller contract: validate its holder,
++// lifetime, integrity, compatibility, and prefix coverage without requiring a
++// live producer. This package stores neither checkpoints nor KV bytes.
++//
++// The failure model assumes one surviving coordinator and trusted callers.
++// Ownership is not an authentication credential. Coordinator restart, failover,
++// persistence, process identity transport, and physical output delivery are
++// outside this package's guarantees.
++package protection
+diff --git a/pkg/coordinator/protection/example_test.go b/pkg/coordinator/protection/example_test.go
+new file mode 100644
+index 00000000..e03e9953
+--- /dev/null
++++ b/pkg/coordinator/protection/example_test.go
+@@ -0,0 +1,67 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package protection
++
++import (
++	"errors"
++	"fmt"
++)
++
++func ExampleGuard() {
++	var guard Guard
++	oldMember, err := guard.Register("synthetic-pod")
++	if err != nil {
++		panic(err)
++	}
++	oldOwner, err := guard.Assign("synthetic-request", oldMember)
++	if err != nil {
++		panic(err)
++	}
++	if err := guard.Commit(oldOwner, 0); err != nil {
++		panic(err)
++	}
++
++	freshMember, err := guard.Register("synthetic-pod")
++	if err != nil {
++		panic(err)
++	}
++	freshOwner, err := guard.Assign("synthetic-request", freshMember)
++	if err != nil {
++		panic(err)
++	}
++	fmt.Println("fresh registration:", freshMember.Incarnation > oldMember.Incarnation)
++	fmt.Println("replacement epoch:", freshOwner.Epoch > oldOwner.Epoch)
++
++	called := false
++	staleEvent := guard.WithOwner(oldOwner, func() error { called = true; return nil })
++	fmt.Println("old event rejected:", errors.Is(staleEvent, ErrStaleOwner) && !called)
++	fmt.Println("old failure rejected:", errors.Is(guard.Fail(oldMember), ErrStaleMembership))
++	fmt.Println("duplicate position rejected:", errors.Is(guard.Commit(freshOwner, 0), ErrOutOfOrder))
++	fmt.Println("replacement position accepted:", guard.Commit(freshOwner, 1) == nil)
++	fmt.Println("request ended:", guard.End(freshOwner) == nil)
++	fmt.Println("terminal output rejected:", errors.Is(guard.Commit(freshOwner, 2), ErrRequestEnded))
++
++	// Output:
++	// fresh registration: true
++	// replacement epoch: true
++	// old event rejected: true
++	// old failure rejected: true
++	// duplicate position rejected: true
++	// replacement position accepted: true
++	// request ended: true
++	// terminal output rejected: true
++}
+diff --git a/pkg/coordinator/protection/guard.go b/pkg/coordinator/protection/guard.go
+new file mode 100644
+index 00000000..2b4783da
+--- /dev/null
++++ b/pkg/coordinator/protection/guard.go
+@@ -0,0 +1,260 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package protection
++
++import (
++	"errors"
++	"sync"
++)
++
++// Rejections leave guard state unchanged. Repeated failure or fencing of an
++// invalidated identity returns a stale error without affecting its replacement.
++var (
++	ErrInvalidIdentity = errors.New("protection: empty identity")
++	ErrStaleMembership = errors.New("protection: stale membership")
++	ErrStaleOwner      = errors.New("protection: stale owner")
++	ErrAttemptActive   = errors.New("protection: attempt active")
++	ErrDraining        = errors.New("protection: member draining")
++	ErrOutOfOrder      = errors.New("protection: commit out of order")
++	ErrRequestEnded    = errors.New("protection: request ended")
++	ErrExhausted       = errors.New("protection: counter exhausted")
++	ErrInvalidEffect   = errors.New("protection: nil effect")
++)
++
++// Membership identifies a registration issued by a surviving coordinator.
++// PodUID is an opaque identifier authenticated by the registration caller.
++// Incarnation increases per PodUID and must not be supplied by a worker.
++type Membership struct {
++	PodUID      string
++	Incarnation uint64
++}
++
++// Owner binds a request attempt to its registered producer.
++// Epoch increases per RequestID and must not be supplied by a worker.
++type Owner struct {
++	RequestID string
++	Member    Membership
++	Epoch     uint64
++}
++
++// Guard serializes membership and attempt transitions in one coordinator.
++// Its zero value is ready for use. A Guard must not be copied after first use.
++// Counters and terminal request records are retained for its entire lifetime
++// to prevent identity reuse; callers must bound that lifetime's identity set.
++type Guard struct {
++	mu       sync.Mutex
++	members  map[string]memberState
++	requests map[string]requestState
++}
++
++type memberState struct {
++	membership Membership
++	draining   bool
++	failed     bool
++}
++
++type requestState struct {
++	owner        Owner
++	active       bool
++	nextPosition uint64
++	ended        bool
++}
++
++// Register replaces the current registration, invalidating every attempt that
++// references it. Every call is a fresh registration, including a repeated call
++// for the same PodUID. Restarted or restored processes must obtain this result
++// before serving; authenticating that process is the caller's responsibility.
++func (g *Guard) Register(podUID string) (Membership, error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if podUID == "" {
++		return Membership{}, ErrInvalidIdentity
++	}
++	if g.members[podUID].membership.Incarnation == ^uint64(0) {
++		return Membership{}, ErrExhausted
++	}
++	if g.members == nil {
++		g.members = make(map[string]memberState)
++	}
++	m := Membership{PodUID: podUID, Incarnation: g.members[podUID].membership.Incarnation + 1}
++	g.members[podUID] = memberState{membership: m}
++	return m, nil
++}
++
++// CheckMember checks registration liveness. A draining member remains live.
++// The result is an observation, not an admission or a lease.
++func (g *Guard) CheckMember(m Membership) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	return g.checkMember(m)
++}
++
++// Drain rejects subsequent assignments while allowing current attempts to
++// finish or publish. A repeated drain of the current member succeeds.
++func (g *Guard) Drain(m Membership) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if err := g.checkMember(m); err != nil {
++		return err
++	}
++	member := g.members[m.PodUID]
++	member.draining = true
++	g.members[m.PodUID] = member
++	return nil
++}
++
++// Fail invalidates the current member and all attempts that reference it.
++// Notifications must carry the observed membership, never only a PodUID.
++func (g *Guard) Fail(m Membership) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if err := g.checkMember(m); err != nil {
++		return err
++	}
++	member := g.members[m.PodUID]
++	member.failed = true
++	g.members[m.PodUID] = member
++	return nil
++}
++
++// Assign admits a request to a current, non-draining member. A live attempt must
++// first be fenced. An attempt invalidated by failure or fresh registration can
++// be replaced directly. Committed positions survive reassignment.
++func (g *Guard) Assign(requestID string, m Membership) (Owner, error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if requestID == "" {
++		return Owner{}, ErrInvalidIdentity
++	}
++	if err := g.checkMember(m); err != nil {
++		return Owner{}, err
++	}
++	if g.members[m.PodUID].draining {
++		return Owner{}, ErrDraining
++	}
++	previous := g.requests[requestID]
++	if previous.ended {
++		return Owner{}, ErrRequestEnded
++	}
++	if previous.active && g.checkMember(previous.owner.Member) == nil {
++		return Owner{}, ErrAttemptActive
++	}
++	if previous.owner.Epoch == ^uint64(0) {
++		return Owner{}, ErrExhausted
++	}
++	if g.requests == nil {
++		g.requests = make(map[string]requestState)
++	}
++	owner := Owner{RequestID: requestID, Member: m, Epoch: previous.owner.Epoch + 1}
++	previous.owner = owner
++	previous.active = true
++	g.requests[requestID] = previous
++	return owner, nil
++}
++
++// Check observes current ownership. It does not authorize a later mutation;
++// use WithOwner to serialize a coordinator mutation with invalidation.
++func (g *Guard) Check(owner Owner) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	return g.checkOwner(owner)
++}
++
++// WithOwner executes a bounded coordinator-local mutation while ownership is
++// current. It can guard routing selection, KV-event ingestion, or checkpoint
++// publication. The callback must not reenter Guard, block on I/O, or wait for
++// another goroutine using Guard. Callback errors are returned without rollback.
++// Work performed asynchronously after the callback requires a fresh guard.
++func (g *Guard) WithOwner(owner Owner, effect func() error) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if err := g.checkOwner(owner); err != nil {
++		return err
++	}
++	if effect == nil {
++		return ErrInvalidEffect
++	}
++	return effect()
++}
++
++// Commit accepts exactly the next zero-based output position for a request.
++// It records sequence acceptance only; it does not write client bytes or retain
++// token IDs. The caller owns output delivery and ambiguous-write termination.
++func (g *Guard) Commit(owner Owner, position uint64) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if err := g.checkOwner(owner); err != nil {
++		return err
++	}
++	r := g.requests[owner.RequestID]
++	if position != r.nextPosition {
++		return ErrOutOfOrder
++	}
++	if r.nextPosition == ^uint64(0) {
++		return ErrExhausted
++	}
++	r.nextPosition++
++	g.requests[owner.RequestID] = r
++	return nil
++}
++
++// Fence abandons only the supplied current attempt, allowing reassignment.
++func (g *Guard) Fence(owner Owner) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if err := g.checkOwner(owner); err != nil {
++		return err
++	}
++	r := g.requests[owner.RequestID]
++	r.active = false
++	g.requests[owner.RequestID] = r
++	return nil
++}
++
++// End makes the current request terminal. Its RequestID cannot be reused
++// within this Guard, including after worker re-registration.
++func (g *Guard) End(owner Owner) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if err := g.checkOwner(owner); err != nil {
++		return err
++	}
++	r := g.requests[owner.RequestID]
++	r.active = false
++	r.ended = true
++	g.requests[owner.RequestID] = r
++	return nil
++}
++
++func (g *Guard) checkMember(m Membership) error {
++	current := g.members[m.PodUID]
++	if m.Incarnation == 0 || current.membership != m || current.failed {
++		return ErrStaleMembership
++	}
++	return nil
++}
++
++func (g *Guard) checkOwner(owner Owner) error {
++	r := g.requests[owner.RequestID]
++	if r.ended {
++		return ErrRequestEnded
++	}
++	if owner.Epoch == 0 || !r.active || r.owner != owner || g.checkMember(owner.Member) != nil {
++		return ErrStaleOwner
++	}
++	return nil
++}
+diff --git a/pkg/coordinator/protection/guard_test.go b/pkg/coordinator/protection/guard_test.go
+new file mode 100644
+index 00000000..f8078528
+--- /dev/null
++++ b/pkg/coordinator/protection/guard_test.go
+@@ -0,0 +1,274 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++ distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package protection
++
++import (
++	"errors"
++	"testing"
++)
++
++func TestFreshRegistrationInvalidatesRestoredMembership(t *testing.T) {
++	var g Guard
++	old := register(t, &g, "pod-a")
++	if old.Incarnation == 0 {
++		t.Fatal("registration must issue a nonzero coordinator incarnation")
++	}
++	fresh := register(t, &g, "pod-a")
++	if fresh.Incarnation <= old.Incarnation {
++		t.Fatal("fresh registration must advance the incarnation")
++	}
++	wantError(t, g.CheckMember(old), ErrStaleMembership)
++	wantError(t, g.CheckMember(fresh), nil)
++	wantError(t, g.CheckMember(Membership{PodUID: "unknown", Incarnation: 1}), ErrStaleMembership)
++	wantError(t, g.CheckMember(Membership{}), ErrStaleMembership)
++	_, err := g.Register("")
++	wantError(t, err, ErrInvalidIdentity)
++	wantError(t, g.CheckMember(fresh), nil)
++}
++
++func TestAttemptOwnershipFencesDelayedOldBoot(t *testing.T) {
++	var g Guard
++	oldMember := register(t, &g, "pod-a")
++	old := assign(t, &g, "request-a", oldMember)
++	if old.Epoch == 0 {
++		t.Fatal("assignment must issue a nonzero coordinator attempt epoch")
++	}
++	wantError(t, g.Check(old), nil)
++	_, err := g.Assign("request-a", oldMember)
++	wantError(t, err, ErrAttemptActive)
++
++	freshMember := register(t, &g, "pod-a")
++	wantError(t, g.Check(old), ErrStaleOwner)
++	fresh := assign(t, &g, "request-a", freshMember)
++	if fresh.Epoch <= old.Epoch {
++		t.Fatal("reassignment must advance the request epoch")
++	}
++	wantError(t, g.Fence(old), ErrStaleOwner)
++	wantError(t, g.Check(fresh), nil)
++	wantError(t, g.Fence(fresh), nil)
++	wantError(t, g.Fence(fresh), ErrStaleOwner)
++	wantError(t, g.Check(fresh), ErrStaleOwner)
++	next := assign(t, &g, "request-a", freshMember)
++	if next.Epoch <= fresh.Epoch {
++		t.Fatal("fenced attempt epoch must never be reused")
++	}
++	forged := next
++	forged.Member = register(t, &g, "pod-b")
++	wantError(t, g.Check(forged), ErrStaleOwner)
++	wantError(t, g.Check(Owner{}), ErrStaleOwner)
++	_, err = g.Assign("", freshMember)
++	wantError(t, err, ErrInvalidIdentity)
++	_, err = g.Assign("request-b", oldMember)
++	wantError(t, err, ErrStaleMembership)
++	wantError(t, g.Check(next), nil)
++}
++
++func TestDrainRejectsAdmissionWithoutFencingExistingAttempt(t *testing.T) {
++	var g Guard
++	member := register(t, &g, "pod-a")
++	owner := assign(t, &g, "request-a", member)
++	wantError(t, g.Drain(member), nil)
++	wantError(t, g.Drain(member), nil)
++	_, err := g.Assign("request-b", member)
++	wantError(t, err, ErrDraining)
++	wantError(t, g.Check(owner), nil)
++	wantError(t, g.CheckMember(member), nil)
++	fresh := register(t, &g, "pod-a")
++	wantError(t, g.Drain(member), ErrStaleMembership)
++	assign(t, &g, "request-b", fresh)
++}
++
++func TestFailureInvalidatesAllAffectedAttemptsButNotNewerOwner(t *testing.T) {
++	var g Guard
++	failed := register(t, &g, "pod-a")
++	survivor := register(t, &g, "pod-b")
++	first := assign(t, &g, "request-a", failed)
++	second := assign(t, &g, "request-b", failed)
++	unaffected := assign(t, &g, "request-c", survivor)
++	wantError(t, g.Fail(failed), nil)
++	wantError(t, g.CheckMember(failed), ErrStaleMembership)
++	wantError(t, g.Check(first), ErrStaleOwner)
++	wantError(t, g.Check(second), ErrStaleOwner)
++	wantError(t, g.Check(unaffected), nil)
++	_, err := g.Assign("request-d", failed)
++	wantError(t, err, ErrStaleMembership)
++	replacement := assign(t, &g, "request-a", survivor)
++	wantError(t, g.Fail(failed), ErrStaleMembership)
++	wantError(t, g.Fence(first), ErrStaleOwner)
++	wantError(t, g.Check(replacement), nil)
++	fresh := register(t, &g, "pod-a")
++	if fresh.Incarnation <= failed.Incarnation {
++		t.Fatal("failure must preserve the membership incarnation counter")
++	}
++	freshAttempt := assign(t, &g, "request-b", fresh)
++	wantError(t, g.Fail(failed), ErrStaleMembership)
++	wantError(t, g.Check(freshAttempt), nil)
++	wantError(t, g.Fail(Membership{}), ErrStaleMembership)
++}
++
++func TestCommitRejectsDuplicatesAndGapsAcrossAttempts(t *testing.T) {
++	var g Guard
++	member := register(t, &g, "pod-a")
++	owner := assign(t, &g, "request-a", member)
++	wantError(t, g.Commit(owner, 1), ErrOutOfOrder)
++	wantError(t, g.Commit(owner, 0), nil)
++	wantError(t, g.Commit(owner, 0), ErrOutOfOrder)
++	wantError(t, g.Commit(owner, 2), ErrOutOfOrder)
++	wantError(t, g.Commit(owner, 1), nil)
++	wantError(t, g.Fence(owner), nil)
++	fresh := assign(t, &g, "request-a", member)
++	wantError(t, g.Commit(fresh, 0), ErrOutOfOrder)
++	wantError(t, g.Commit(fresh, 1), ErrOutOfOrder)
++	wantError(t, g.Commit(fresh, 2), nil)
++	wantError(t, g.Commit(owner, 3), ErrStaleOwner)
++	wantError(t, g.Drain(member), nil)
++	wantError(t, g.Commit(fresh, 3), nil)
++}
++
++func TestEndedRequestCannotCommitPublishOrRestart(t *testing.T) {
++	var g Guard
++	member := register(t, &g, "pod-a")
++	old := assign(t, &g, "request-a", member)
++	wantError(t, g.Fence(old), nil)
++	owner := assign(t, &g, "request-a", member)
++	wantError(t, g.End(old), ErrStaleOwner)
++	wantError(t, g.Check(owner), nil)
++	wantError(t, g.End(owner), nil)
++	wantError(t, g.End(owner), ErrRequestEnded)
++	wantError(t, g.Check(owner), ErrRequestEnded)
++	wantError(t, g.Commit(owner, 0), ErrRequestEnded)
++	wantError(t, g.Fence(owner), ErrRequestEnded)
++	wantError(t, g.WithOwner(owner, func() error {
++		t.Error("ended request callback executed")
++		return nil
++	}), ErrRequestEnded)
++	_, err := g.Assign("request-a", member)
++	wantError(t, err, ErrRequestEnded)
++	fresh := register(t, &g, "pod-a")
++	_, err = g.Assign("request-a", fresh)
++	wantError(t, err, ErrRequestEnded)
++}
++
++func TestBoundaryEffectsRequireCurrentOwner(t *testing.T) {
++	var g Guard
++	member := register(t, &g, "pod-a")
++	old := assign(t, &g, "request-a", member)
++	committed := make(map[string]Membership)
++	wantError(t, g.WithOwner(old, func() error {
++		committed["checkpoint-a"] = member
++		return nil
++	}), nil)
++	if len(committed) != 1 {
++		t.Fatal("current publication must execute its coordinator mutation")
++	}
++	wantError(t, g.Fail(member), nil)
++	// The guard does not own or revalidate independently committed records.
++	if committed["checkpoint-a"] != member {
++		t.Fatal("producer failure must not erase committed checkpoint metadata")
++	}
++	freshMember := register(t, &g, "pod-b")
++	fresh := assign(t, &g, "request-a", freshMember)
++	for _, boundary := range []string{"routing", "kv-event", "checkpoint-publication"} {
++		t.Run(boundary, func(t *testing.T) {
++			called := false
++			effect := func() error { called = true; return nil }
++			wantError(t, g.WithOwner(old, effect), ErrStaleOwner)
++			if called {
++				t.Fatal("stale boundary callback must not mutate coordinator state")
++			}
++			wantError(t, g.WithOwner(fresh, effect), nil)
++			if !called {
++				t.Fatal("current boundary callback must execute")
++			}
++		})
++	}
++	callbackError := errors.New("synthetic mutation rejected")
++	wantError(t, g.WithOwner(fresh, func() error { return callbackError }), callbackError)
++	wantError(t, g.WithOwner(fresh, nil), ErrInvalidEffect)
++	wantError(t, g.End(fresh), nil)
++	called := false
++	wantError(t, g.WithOwner(fresh, func() error { called = true; return nil }), ErrRequestEnded)
++	if called {
++		t.Fatal("ended request must not apply a boundary mutation")
++	}
++}
++
++func TestCountersRefuseWraparoundWithoutChangingState(t *testing.T) {
++	t.Run("registration", func(t *testing.T) {
++		var g Guard
++		m := register(t, &g, "pod-a")
++		m.Incarnation = ^uint64(0)
++		g.members[m.PodUID] = memberState{membership: m}
++		got, err := g.Register(m.PodUID)
++		wantError(t, err, ErrExhausted)
++		if got != (Membership{}) {
++			t.Fatal("exhausted registration must not issue a membership")
++		}
++		wantError(t, g.CheckMember(m), nil)
++	})
++	t.Run("attempt", func(t *testing.T) {
++		var g Guard
++		m := register(t, &g, "pod-a")
++		old := assign(t, &g, "request-a", m)
++		state := g.requests[old.RequestID]
++		state.owner.Epoch = ^uint64(0)
++		state.active = false
++		g.requests[old.RequestID] = state
++		got, err := g.Assign(old.RequestID, m)
++		wantError(t, err, ErrExhausted)
++		if got != (Owner{}) || g.requests[old.RequestID] != state {
++			t.Fatal("exhausted assignment must preserve the fenced request")
++		}
++	})
++	t.Run("commit", func(t *testing.T) {
++		var g Guard
++		m := register(t, &g, "pod-a")
++		owner := assign(t, &g, "request-a", m)
++		state := g.requests[owner.RequestID]
++		state.nextPosition = ^uint64(0)
++		g.requests[owner.RequestID] = state
++		wantError(t, g.Commit(owner, state.nextPosition), ErrExhausted)
++		if g.requests[owner.RequestID] != state {
++			t.Fatal("exhausted commit must preserve its sequence position")
++		}
++	})
++}
++
++func assign(t *testing.T, g *Guard, request string, m Membership) Owner {
++	t.Helper()
++	owner, err := g.Assign(request, m)
++	if err != nil {
++		t.Fatalf("assign synthetic request: %v", err)
++	}
++	return owner
++}
++
++func register(t *testing.T, g *Guard, pod string) Membership {
++	t.Helper()
++	m, err := g.Register(pod)
++	if err != nil {
++		t.Fatalf("register synthetic pod: %v", err)
++	}
++	return m
++}
++
++func wantError(t *testing.T, got, want error) {
++	t.Helper()
++	if !errors.Is(got, want) {
++		t.Fatalf("error = %v, want %v", got, want)
++	}
++}
+diff --git a/pkg/coordinator/server/recovery_failclosed_test.go b/pkg/coordinator/server/recovery_failclosed_test.go
+new file mode 100644
+index 00000000..2fba0068
+--- /dev/null
++++ b/pkg/coordinator/server/recovery_failclosed_test.go
+@@ -0,0 +1,126 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package server_test
++
++import (
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
++)
++
++func TestRecoveryMalformedAfterPrefix(t *testing.T) {
++	for _, bad := range []string{
++		`{"choices":[{"index":0,"text":"BAD","token_ids":[null]}]}`,
++		`{"choices":[{"index":0,"text":"BAD","token_ids":[12],"reasoning":"unsupported"}]}`,
++		`{"choices":[{"index":0,"text":"BAD","token_ids":[12,-1]}]}`,
++		`{"choices":[{"index":0,"text":"BAD","token_ids":[12]}]} trailing`,
++	} {
++		t.Run(bad, func(t *testing.T) {
++			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				tokenFrame(w, "a", "a", []int{11}, nil, []int{1, 2})
++				fmt.Fprintf(w, "data: %s\n\n", bad)
++			}))
++			defer backend.Close()
++			reg, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			url := recoveryServer(t, backend.URL, map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: reg})
++			resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(url+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer resp.Body.Close()
++			data, _ := io.ReadAll(resp.Body)
++			if strings.Contains(string(data), "BAD") || !strings.Contains(string(data), `"error"`) || strings.Count(string(data), "[DONE]") != 1 {
++				t.Fatalf("malformed suffix did not fail closed atomically: %s", data)
++			}
++			waitRecoveryCleanup(t, reg)
++		})
++	}
++}
++
++func TestRecoveryExhaustion(t *testing.T) {
++	var calls atomic.Int32
++	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		w.Header().Set("Content-Type", "text/event-stream")
++		tokenFrame(w, "a", "a", []int{11}, nil, []int{1, 2})
++	}))
++	defer a.Close()
++	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		w.Header().Set("Content-Type", "text/event-stream")
++		tokenFrame(w, "b", "b", []int{12}, nil, []int{1, 2, 11})
++	}))
++	defer b.Close()
++	reg, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "a", Endpoint: a.URL}, {PodUID: "b", Endpoint: b.URL}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	url := recoveryServer(t, a.URL, map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: reg})
++	resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(url+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	data, _ := io.ReadAll(resp.Body)
++	if calls.Load() != 2 || strings.Count(string(data), `"error"`) != 1 || strings.Count(string(data), "[DONE]") != 1 {
++		t.Fatalf("unbounded or unterminated exhaustion: calls=%d %s", calls.Load(), data)
++	}
++	waitRecoveryCleanup(t, reg)
++}
++
++func TestRecoveryRejectsUnsafeInput(t *testing.T) {
++	for _, body := range []string{
++		`{"model":"m","prompt":[1,null],"stream":true,"max_tokens":3,"temperature":0}`,
++		`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":null}`,
++		`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0,"presence_penalty":null}`,
++		`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0,"tools":[]}`,
++	} {
++		t.Run(body, func(t *testing.T) {
++			var calls atomic.Int32
++			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				w.WriteHeader(http.StatusInternalServerError)
++			}))
++			defer backend.Close()
++			reg, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			url := recoveryServer(t, backend.URL, map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: reg})
++			resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(url+"/v1/completions", "application/json", strings.NewReader(body))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer resp.Body.Close()
++			_, _ = io.Copy(io.Discard, resp.Body)
++			if resp.StatusCode != http.StatusBadRequest || calls.Load() != 0 {
++				t.Fatalf("unsafe input reached backend: status=%d calls=%d", resp.StatusCode, calls.Load())
++			}
++		})
++	}
++}
+diff --git a/pkg/coordinator/server/recovery_frame_bound_test.go b/pkg/coordinator/server/recovery_frame_bound_test.go
+new file mode 100644
+index 00000000..656cfa02
+--- /dev/null
++++ b/pkg/coordinator/server/recovery_frame_bound_test.go
+@@ -0,0 +1,181 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package server_test
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"slices"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
++)
++
++func TestRecoveryPromptEchoFrameBound(t *testing.T) {
++	for _, tc := range []struct {
++		name        string
++		promptCount int
++		budget      int
++		replace     bool
++	}{
++		{name: "healthy_maximum_prompt", promptCount: 65536, budget: 1},
++		{name: "replacement_echo_grows_past_256KiB", promptCount: 50000, budget: 8192, replace: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			prompt := make([]int, tc.promptCount)
++			for i := range prompt {
++				prompt[i] = 1000
++			}
++			accepted := make([]int, tc.budget-1)
++			for i := range accepted {
++				accepted[i] = 11
++			}
++			expectedReplacement := append(slices.Clone(prompt), accepted...)
++
++			// Matches completion/{protocol.py,serving.py} at vLLM
++			// 5df63a7203cdb9328d824a27b682e77c7b9928be: choice-scoped
++			// prompt metadata, nullable stop_reason and logprobs.
++			frame := func(text string, ids, echo []int, finish any) []byte {
++				t.Helper()
++				data, err := json.Marshal(map[string]any{
++					"id": "source", "object": "text_completion", "created": 1, "model": "m",
++					"choices": []any{map[string]any{
++						"index": 0, "text": text, "token_ids": ids, "prompt_token_ids": echo,
++						"logprobs": nil, "finish_reason": finish, "stop_reason": nil,
++					}},
++				})
++				if err != nil {
++					t.Fatal(err)
++				}
++				return append(append([]byte("data: "), data...), '\n', '\n')
++			}
++			first := frame("a", []int{11}, prompt, "stop")
++			var second, replacement []byte
++			if tc.replace {
++				first = frame("a", []int{11}, prompt, nil)
++				second = frame("", accepted[1:], nil, nil)
++				replacement = frame("b", []int{12}, expectedReplacement, "stop")
++				if len(first) >= 256*1024 || len(second) >= 256*1024 || len(replacement) <= 256*1024 {
++					t.Fatal("fixture does not cross the SSE limit only on replacement")
++				}
++			} else if len(first) <= 256*1024 {
++				t.Fatal("maximum prompt fixture does not exceed the SSE limit")
++			}
++			t.Logf("SSE bytes: first=%d second=%d replacement=%d replacement_context_ids=%d", len(first), len(second), len(replacement), len(expectedReplacement))
++
++			checkInput := func(r *http.Request, wantPrompt []int, wantBudget int) bool {
++				var input struct {
++					Prompt         []int `json:"prompt"`
++					MaxTokens      int   `json:"max_tokens"`
++					ReturnTokenIDs bool  `json:"return_token_ids"`
++				}
++				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
++					t.Errorf("decode backend input: %v", err)
++					return false
++				}
++				if !slices.Equal(input.Prompt, wantPrompt) || input.MaxTokens != wantBudget || !input.ReturnTokenIDs {
++					t.Errorf("incorrect backend input: prompt_count=%d want=%d max_tokens=%d want=%d return_token_ids=%v", len(input.Prompt), len(wantPrompt), input.MaxTokens, wantBudget, input.ReturnTokenIDs)
++					return false
++				}
++				return true
++			}
++			var initialCalls, replacementCalls atomic.Int32
++			a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				initialCalls.Add(1)
++				if !checkInput(r, prompt, tc.budget) {
++					w.WriteHeader(http.StatusBadRequest)
++					return
++				}
++				w.Header().Set("Content-Type", "text/event-stream")
++				_, _ = w.Write(first)
++				if tc.replace {
++					_, _ = w.Write(second)
++					// EOF without finish or DONE forces actual recovery.
++					return
++				}
++				fmt.Fprint(w, "data: [DONE]\n\n")
++			}))
++			defer a.Close()
++			b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				replacementCalls.Add(1)
++				if !tc.replace || !checkInput(r, expectedReplacement, 1) {
++					w.WriteHeader(http.StatusBadRequest)
++					return
++				}
++				w.Header().Set("Content-Type", "text/event-stream")
++				_, _ = w.Write(replacement)
++				fmt.Fprint(w, "data: [DONE]\n\n")
++			}))
++			defer b.Close()
++			registry, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "a", Endpoint: a.URL}, {PodUID: "b", Endpoint: b.URL}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			address := recoveryServer(t, a.URL, map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: registry})
++			input, err := json.Marshal(map[string]any{"model": "m", "prompt": prompt, "stream": true, "max_tokens": tc.budget, "temperature": 0})
++			if err != nil {
++				t.Fatal(err)
++			}
++			resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(address+"/v1/completions", "application/json", bytes.NewReader(input))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer resp.Body.Close()
++			data, err := io.ReadAll(resp.Body)
++			if err != nil {
++				t.Fatal(err)
++			}
++			output := string(data)
++			var gotIDs []int
++			var gotText string
++			for _, line := range strings.Split(output, "\n") {
++				if !strings.HasPrefix(line, "data: {") {
++					continue
++				}
++				var result struct {
++					Choices []struct {
++						Text string `json:"text"`
++						IDs  []int  `json:"token_ids"`
++					} `json:"choices"`
++				}
++				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &result); err != nil {
++					t.Fatal(err)
++				}
++				for _, choice := range result.Choices {
++					gotIDs = append(gotIDs, choice.IDs...)
++					gotText += choice.Text
++				}
++			}
++			wantIDs, wantText, wantReplacementCalls := []int{11}, "a", int32(0)
++			if tc.replace {
++				wantIDs = append(slices.Clone(accepted), 12)
++				wantText, wantReplacementCalls = "ab", 1
++			}
++			if resp.StatusCode != http.StatusOK || strings.Contains(output, `"error"`) || !slices.Equal(gotIDs, wantIDs) || gotText != wantText || strings.Count(output, `"finish_reason":"stop"`) != 1 || strings.Count(output, "[DONE]") != 1 || initialCalls.Load() != 1 || replacementCalls.Load() != wantReplacementCalls {
++				t.Errorf("large prompt echo rejected: status=%d error_frame=%v text=%q accepted_ids=%d want=%d initial_calls=%d replacement_calls=%d want=%d finish_count=%d done_count=%d", resp.StatusCode, strings.Contains(output, `"error"`), gotText, len(gotIDs), len(wantIDs), initialCalls.Load(), replacementCalls.Load(), wantReplacementCalls, strings.Count(output, `"finish_reason":"stop"`), strings.Count(output, "[DONE]"))
++			}
++			waitRecoveryCleanup(t, registry)
++		})
++	}
++}
+diff --git a/pkg/coordinator/server/recovery_integration_test.go b/pkg/coordinator/server/recovery_integration_test.go
+new file mode 100644
+index 00000000..5b0e2489
+--- /dev/null
++++ b/pkg/coordinator/server/recovery_integration_test.go
+@@ -0,0 +1,324 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package server_test
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/protection"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
++)
++
++func recoveryServer(t *testing.T, address string, params map[string]any) string {
++	t.Helper()
++	gw := gateway.New(config.GatewayConfig{Address: address, Timeout: time.Second})
++	cfg := &config.Config{Pipeline: config.PipelineConfig{UseOpenAIFormat: true, Steps: []config.StepConfig{{Type: "decode", Params: params}}}}
++	p, err := builder.Build(cfg, gw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s, err := server.New(config.ServerConfig{ReadTimeout: time.Second}, p, gw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan error, 1)
++	go func() { done <- s.Serve(context.Background(), l) }()
++	t.Cleanup(func() {
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		defer cancel()
++		_ = s.Shutdown(ctx)
++		select {
++		case <-done:
++		case <-ctx.Done():
++			t.Error("server failed to shut down")
++		}
++	})
++	return "http://" + l.Addr().String()
++}
++
++func tokenFrame(w http.ResponseWriter, id, text string, ids []int, finish any, prompt []int) {
++	choice := map[string]any{"index": 0, "text": text, "token_ids": ids, "finish_reason": finish, "stop_reason": nil, "prompt_token_ids": prompt}
++	frame := map[string]any{"id": id, "object": "text_completion", "choices": []any{choice}}
++	b, _ := json.Marshal(frame)
++	fmt.Fprintf(w, "data: %s\n\n", b)
++	w.(http.Flusher).Flush()
++}
++
++func TestRecoveryMidstream(t *testing.T) {
++	observed := make(chan struct{})
++	second := make(chan map[string]any, 1)
++	attempts := make(chan protection.Owner, 2)
++	var registry *steps.RecoveryRegistry
++	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		tokenFrame(w, "attempt-a", "a", []int{11}, nil, []int{1, 2})
++		select {
++		case <-observed:
++		case <-r.Context().Done():
++			return
++		case <-time.After(2 * time.Second):
++			return
++		}
++		conn, _, err := w.(http.Hijacker).Hijack()
++		if err == nil {
++			_ = conn.Close()
++		}
++	}))
++	defer a.Close()
++	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body map[string]any
++		_ = json.NewDecoder(r.Body).Decode(&body)
++		second <- body
++		w.Header().Set("Content-Type", "text/event-stream")
++		w.(http.Flusher).Flush()
++		old, current := <-attempts, <-attempts
++		if current.Epoch != old.Epoch+1 || current.Member.PodUID == old.Member.PodUID {
++			t.Error("replacement identity/epoch not changed")
++		}
++		callbackCtx, cancel := context.WithTimeout(r.Context(), time.Second)
++		defer cancel()
++		if err := registry.Accept(callbackCtx, old, []byte(`{"choices":[{"index":0,"text":"STALE","token_ids":[999]}]}`)); !errors.Is(err, protection.ErrStaleOwner) {
++			t.Errorf("stale callback accepted: %v", err)
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		tokenFrame(w, "attempt-b", "bc", []int{12, 13}, "length", []int{1, 2, 11})
++		fmt.Fprint(w, "data: [DONE]\n\n")
++	}))
++	defer b.Close()
++	var err error
++	registry, err = steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "pod-a", Endpoint: a.URL}, {PodUID: "pod-b", Endpoint: b.URL}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	registry.ObserveAttempt = func(o protection.Owner) { attempts <- o }
++	params := map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: registry}
++	url := recoveryServer(t, a.URL, params)
++	client := &http.Client{Timeout: 4 * time.Second}
++	resp, err := client.Post(url+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	reader := bufio.NewReader(resp.Body)
++	line, err := reader.ReadString('\n')
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !strings.Contains(line, `"text":"a"`) {
++		t.Fatalf("prefix not observed: %s", line)
++	}
++	close(observed)
++	rest, readErr := io.ReadAll(reader)
++	output := line + string(rest)
++	if readErr != nil || strings.Contains(output, "STALE") || !strings.Contains(output, `"text":"bc"`) || strings.Count(output, "[DONE]") != 1 || strings.Count(output, `"finish_reason":"length"`) != 1 {
++		t.Fatalf("same client stream did not recover: err=%v output=%s", readErr, output)
++	}
++	select {
++	case body := <-second:
++		got, _ := json.Marshal(body["prompt"])
++		if string(got) != "[1,2,11]" || body["max_tokens"] != float64(2) {
++			t.Fatalf("incorrect continuation: %v", body)
++		}
++		if _, ok := body["kv_transfer_params"]; ok {
++			t.Fatal("spent KV forwarded")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("replacement not invoked")
++	}
++	ids := map[string]bool{}
++	for _, line := range strings.Split(output, "\n") {
++		if strings.HasPrefix(line, "data: {") {
++			var f map[string]any
++			_ = json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &f)
++			if id, ok := f["id"].(string); ok {
++				ids[id] = true
++			}
++		}
++	}
++	if len(ids) != 1 || !strings.Contains(output, `"completion_tokens":3`) || !strings.Contains(output, `"prompt_tokens":2`) || strings.Contains(output, `"token_ids":[999]`) {
++		t.Fatalf("logical response, usage, or stale IDs invalid: ids=%v output=%s", ids, output)
++	}
++	waitRecoveryCleanup(t, registry)
++}
++
++func waitRecoveryCleanup(t *testing.T, r *steps.RecoveryRegistry) {
++	t.Helper()
++	deadline := time.Now().Add(time.Second)
++	for r.ActiveRequests() != 0 && time.Now().Before(deadline) {
++		time.Sleep(time.Millisecond)
++	}
++	if r.ActiveRequests() != 0 {
++		t.Fatal("active recovery request leaked")
++	}
++}
++
++func TestRecoveryHealthy(t *testing.T) {
++	for _, enabled := range []bool{false, true} {
++		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
++			var calls atomic.Int32
++			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				w.Header().Set("Content-Type", "text/event-stream")
++				tokenFrame(w, "healthy", "abc", []int{11, 12, 13}, "length", []int{1, 2})
++				fmt.Fprint(w, "data: [DONE]\n\n")
++			}))
++			defer backend.Close()
++			reg, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "healthy", Endpoint: backend.URL}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			url := recoveryServer(t, backend.URL, map[string]any{steps.ParamRecomputeRecovery: enabled, steps.ParamRecoveryRegistry: reg})
++			resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(url+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer resp.Body.Close()
++			b, err := io.ReadAll(resp.Body)
++			if err != nil || !strings.Contains(string(b), `"text":"abc"`) || strings.Count(string(b), "[DONE]") != 1 || calls.Load() != 1 {
++				t.Fatalf("healthy control failed: %s %v calls=%d", b, err, calls.Load())
++			}
++			waitRecoveryCleanup(t, reg)
++		})
++	}
++}
++
++func TestRecoveryCancellation(t *testing.T) {
++	for _, replacement := range []bool{false, true} {
++		t.Run(fmt.Sprint(replacement), func(t *testing.T) {
++			canceled := make(chan struct{}, 2)
++			a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				tokenFrame(w, "a", "a", []int{11}, nil, []int{1, 2})
++				if replacement {
++					return
++				}
++				<-r.Context().Done()
++				canceled <- struct{}{}
++			}))
++			defer a.Close()
++			b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				tokenFrame(w, "b", "b", []int{12}, nil, []int{1, 2, 11})
++				<-r.Context().Done()
++				canceled <- struct{}{}
++			}))
++			defer b.Close()
++			reg, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "a", Endpoint: a.URL}, {PodUID: "b", Endpoint: b.URL}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			url := recoveryServer(t, a.URL, map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: reg})
++			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++			defer cancel()
++			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/completions", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++			req.Header.Set("Content-Type", "application/json")
++			resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer resp.Body.Close()
++			scanner := bufio.NewScanner(resp.Body)
++			target := `"text":"a"`
++			if replacement {
++				target = `"text":"b"`
++			}
++			seen := false
++			for scanner.Scan() {
++				if strings.Contains(scanner.Text(), target) {
++					seen = true
++					break
++				}
++			}
++			if !seen {
++				t.Fatal("target attempt never delivered output")
++			}
++			cancel()
++			_ = resp.Body.Close()
++			select {
++			case <-canceled:
++			case <-time.After(time.Second):
++				t.Fatal("upstream context not canceled")
++			}
++			waitRecoveryCleanup(t, reg)
++		})
++	}
++}
++
++func TestRecoveryRejectsBypassPipeline(t *testing.T) {
++	for _, bypass := range []string{"conditional-decode", "async-broker"} {
++		t.Run(bypass, func(t *testing.T) {
++			reg, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "a", Endpoint: "http://127.0.0.1:1"}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			cfg := &config.Config{Pipeline: config.PipelineConfig{UseOpenAIFormat: true, Steps: []config.StepConfig{{Type: bypass}, {Type: "decode", Params: map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: reg}}}}}
++			_, err = builder.Build(cfg, gateway.New(config.GatewayConfig{Address: "http://127.0.0.1:1"}))
++			if err == nil || !strings.Contains(err.Error(), "recovery") {
++				t.Fatalf("unsafe bypass not rejected by recovery validation: %v", err)
++			}
++		})
++	}
++}
++
++func TestRecoveryMalformedIDs(t *testing.T) {
++	for _, ids := range [][]int{nil, {11, -1}} {
++		t.Run(fmt.Sprint(ids), func(t *testing.T) {
++			var calls atomic.Int32
++			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				w.Header().Set("Content-Type", "text/event-stream")
++				tokenFrame(w, "a", "BAD", ids, nil, []int{1, 2})
++			}))
++			defer backend.Close()
++			reg, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			url := recoveryServer(t, backend.URL, map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: reg})
++			resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(url+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer resp.Body.Close()
++			data, _ := io.ReadAll(resp.Body)
++			if strings.Contains(string(data), "BAD") || !strings.Contains(string(data), `"error"`) || strings.Count(string(data), "[DONE]") != 1 || calls.Load() != 1 {
++				t.Fatalf("malformed IDs did not fail closed atomically: %s", data)
++			}
++			waitRecoveryCleanup(t, reg)
++		})
++	}
++}
+diff --git a/pkg/coordinator/server/recovery_vllm_contract_test.go b/pkg/coordinator/server/recovery_vllm_contract_test.go
+new file mode 100644
+index 00000000..8f87d421
+--- /dev/null
++++ b/pkg/coordinator/server/recovery_vllm_contract_test.go
+@@ -0,0 +1,94 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package server_test
++
++import (
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
++)
++
++// The fixture follows completion/{protocol.py,serving.py} at vLLM
++// 5df63a7203cdb9328d824a27b682e77c7b9928be. It does not run an engine.
++func TestRecoveryPinnedVLLMCompletionShape(t *testing.T) {
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		fmt.Fprint(w, "data: {\"id\":\"source\",\"object\":\"text_completion\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"text\":\"a\",\"token_ids\":[11],\"prompt_token_ids\":[1,2],\"logprobs\":null,\"finish_reason\":null,\"stop_reason\":null}]}\n\n")
++		fmt.Fprint(w, "data: {\"id\":\"source\",\"object\":\"text_completion\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"text\":\"b\",\"token_ids\":[12],\"prompt_token_ids\":null,\"logprobs\":null,\"finish_reason\":\"length\",\"stop_reason\":null}]}\n\n")
++		fmt.Fprint(w, "data: [DONE]\n\n")
++	}))
++	defer backend.Close()
++	registry, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "shape", Endpoint: backend.URL}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	address := recoveryServer(t, backend.URL, map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: registry})
++	resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(address+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":2,"temperature":0}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	data, err := io.ReadAll(resp.Body)
++	output := string(data)
++	if err != nil || strings.Contains(output, `"error"`) || !strings.Contains(output, `"text":"a"`) || !strings.Contains(output, `"text":"b"`) || strings.Count(output, "[DONE]") != 1 {
++		t.Fatalf("pinned vLLM-shaped fixture rejected: error=%v output=%s", err, output)
++	}
++	waitRecoveryCleanup(t, registry)
++}
++
++func TestRecoveryDoesNotContinuePastAcceptedFinish(t *testing.T) {
++	for _, finish := range []string{"stop", "length"} {
++		t.Run(finish, func(t *testing.T) {
++			a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				tokenFrame(w, "a", "a", []int{11}, finish, []int{1, 2})
++				// Transport ends after the validated finish-bearing frame, before DONE.
++			}))
++			defer a.Close()
++			var replacementCalls atomic.Int32
++			b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				replacementCalls.Add(1)
++				w.Header().Set("Content-Type", "text/event-stream")
++				tokenFrame(w, "b", "EXTRA", []int{12}, "stop", []int{1, 2, 11})
++				fmt.Fprint(w, "data: [DONE]\n\n")
++			}))
++			defer b.Close()
++			registry, err := steps.NewRecoveryRegistry([]steps.RecoveryWorker{{PodUID: "a", Endpoint: a.URL}, {PodUID: "b", Endpoint: b.URL}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			address := recoveryServer(t, a.URL, map[string]any{steps.ParamRecomputeRecovery: true, steps.ParamRecoveryRegistry: registry})
++			resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(address+"/v1/completions", "application/json", strings.NewReader(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":3,"temperature":0}`))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer resp.Body.Close()
++			data, err := io.ReadAll(resp.Body)
++			if err != nil || replacementCalls.Load() != 0 || strings.Contains(string(data), "EXTRA") || strings.Count(string(data), "[DONE]") != 1 {
++				t.Fatalf("continued after accepted finish: replacement_calls=%d error=%v output=%s", replacementCalls.Load(), err, data)
++			}
++			waitRecoveryCleanup(t, registry)
++		})
++	}
++}
+diff --git a/pkg/coordinator/steps/decode.go b/pkg/coordinator/steps/decode.go
+index 1a641ab1..1320be43 100644
+--- a/pkg/coordinator/steps/decode.go
++++ b/pkg/coordinator/steps/decode.go
+@@ -47,6 +47,7 @@ type DecodeStep struct {
+ 	forceStream       bool
+ 	budget            *forceStreamBudget
+ 	forwardTokenIDs   bool
++	recovery          *RecoveryRegistry
+ }
+ 
+ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
+@@ -80,12 +81,26 @@ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
+ 		}
+ 		step.budget = budget
+ 	}
++	enabled, _, err := paramBool(params, ParamRecomputeRecovery)
++	if err != nil {
++		return nil, err
++	}
++	if enabled {
++		registry, ok := params[ParamRecoveryRegistry].(*RecoveryRegistry)
++		if !ok || registry == nil || forceStream {
++			return nil, errors.New("decode: recovery requires trusted registry and no force_stream")
++		}
++		step.recovery = registry
++	}
+ 	return step, nil
+ }
+ 
+ func (s *DecodeStep) Name() string { return DecodeStepName }
+ 
+ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
++	if s.recovery != nil {
++		return s.executeRecovery(ctx, reqCtx)
++	}
+ 	if reqCtx.IsSGLangGRPC() {
+ 		return s.executeSGLangGRPC(ctx, reqCtx)
+ 	}
+diff --git a/pkg/coordinator/steps/recovery.go b/pkg/coordinator/steps/recovery.go
+new file mode 100644
+index 00000000..2d853fde
+--- /dev/null
++++ b/pkg/coordinator/steps/recovery.go
+@@ -0,0 +1,739 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package steps
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/google/uuid"
++	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/protection"
++)
++
++const ParamRecomputeRecovery = "recompute_recovery"
++const ParamRecoveryRegistry = "recovery_registry"
++
++// RecoveryWorker must be supplied by a trusted registration caller. This API
++// does not authenticate a process or discover Kubernetes membership.
++type RecoveryWorker struct{ PodUID, Endpoint string }
++type recoveryWorker struct {
++	member   protection.Membership
++	endpoint string
++}
++type recoveryEvent struct {
++	owner protection.Owner
++	data  []byte
++	err   error
++	ack   chan error
++}
++
++type recoverySession struct {
++	q    chan recoveryEvent
++	done chan struct{}
++}
++
++// RecoveryRegistry has a bounded, immutable worker cohort. Guard tombstones
++// persist for its lifetime; the caller must bound that lifetime's request set.
++type RecoveryRegistry struct {
++	guard   protection.Guard
++	workers []recoveryWorker
++	mu      sync.Mutex
++	active  map[string]*recoverySession
++	// ObserveAttempt runs synchronously before the upstream request. It must not block.
++	// Configure it before concurrent serving and do not mutate it while serving.
++	ObserveAttempt func(protection.Owner)
++	// Audit is a private, bounded experiment sink. Configure before serving.
++	Audit *RecoveryAudit
++}
++
++var errRecoveryAudit = errors.New("experimental recovery audit unavailable")
++
++// recoveryAttemptStall bounds how long one upstream attempt may go without an accepted token
++// (from dispatch to the first token, and between tokens). Exceeding it is reported as attempt_timeout.
++var recoveryAttemptStall = 10 * time.Second
++
++// Bounds for an operator-supplied stall bound (--experimental-recovery-attempt-stall).
++const (
++	minRecoveryAttemptStall = time.Second
++	maxRecoveryAttemptStall = 10 * time.Minute
++)
++
++// RecoveryAttemptStall returns the current per-attempt stall bound.
++func RecoveryAttemptStall() time.Duration { return recoveryAttemptStall }
++
++// SetRecoveryAttemptStall sets the per-attempt stall bound. It must cover worst-case prefill of the
++// longest admitted prompt plus the largest inter-token gap; values outside [1s, 10m] are rejected and
++// leave the bound unchanged. Call once at startup, before serving.
++func SetRecoveryAttemptStall(d time.Duration) error {
++	if d < minRecoveryAttemptStall || d > maxRecoveryAttemptStall {
++		return errors.New("recovery attempt stall outside [1s, 10m]")
++	}
++	recoveryAttemptStall = d
++	return nil
++}
++
++const recoveryAuditMaxBytes = 4 * 1024 * 1024
++const recoveryAuditMaxEvents = 32768
++
++type recoveryAuditFile interface {
++	Write([]byte) (int, error)
++	Sync() error
++	Close() error
++}
++
++// RecoveryAudit writes only coordinator-selected identity and token evidence.
++// A sink error is sticky and stops audited requests without replay.
++type RecoveryAudit struct {
++	mu        sync.Mutex
++	file      recoveryAuditFile
++	remaining int
++	seq       uint64
++	err       error
++	closed    bool
++}
++
++type recoveryAuditEvent struct {
++	SchemaVersion   int     `json:"schema_version"`
++	Seq             uint64  `json:"seq"`
++	TimeUnixNano    int64   `json:"time_unix_nano"`
++	LogicalID       string  `json:"logical_id"`
++	Event           string  `json:"event"`
++	PodUID          string  `json:"pod_uid,omitempty"`
++	Incarnation     uint64  `json:"incarnation,omitempty"`
++	Epoch           uint64  `json:"epoch,omitempty"`
++	CurrentEpoch    uint64  `json:"current_epoch,omitempty"`
++	PromptIDs       []int   `json:"prompt_ids,omitempty"`
++	RemainingBudget int     `json:"remaining_budget,omitempty"`
++	TokenIDs        *[]int  `json:"token_ids,omitempty"`
++	Position        *uint64 `json:"position,omitempty"`
++	AcceptedCount   int     `json:"accepted_count"`
++	Reason          string  `json:"reason,omitempty"`
++	Finish          string  `json:"finish,omitempty"`
++	Result          string  `json:"result,omitempty"`
++}
++
++// NewRecoveryAudit exclusively creates a new 0600 regular file. No existing
++// file (including symlinks, FIFOs and devices) is opened or overwritten.
++func NewRecoveryAudit(path string) (*RecoveryAudit, error) {
++	if !filepath.IsAbs(path) {
++		return nil, errRecoveryAudit
++	}
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
++	if err != nil {
++		return nil, errRecoveryAudit
++	}
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
++		_ = f.Close()
++		return nil, errRecoveryAudit
++	}
++	return &RecoveryAudit{file: f, remaining: recoveryAuditMaxBytes}, nil
++}
++
++func (a *RecoveryAudit) record(event recoveryAuditEvent) error {
++	if a == nil {
++		return nil
++	}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if a.err != nil || a.closed {
++		return errRecoveryAudit
++	}
++	event.SchemaVersion, event.Seq, event.TimeUnixNano = 1, a.seq+1, time.Now().UnixNano()
++	data, err := json.Marshal(event)
++	data = append(data, '\n')
++	if err != nil || len(data) > a.remaining || a.seq >= recoveryAuditMaxEvents {
++		a.err = errRecoveryAudit
++		return a.err
++	}
++	n, err := a.file.Write(data)
++	if err != nil || n != len(data) {
++		a.err = errRecoveryAudit
++		return a.err
++	}
++	a.remaining -= n
++	a.seq++
++	if a.file.Sync() != nil {
++		a.err = errRecoveryAudit
++	}
++	return a.err
++}
++
++func (a *RecoveryAudit) Close() error {
++	if a == nil {
++		return nil
++	}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if !a.closed {
++		if a.file.Sync() != nil {
++			a.err = errRecoveryAudit
++		}
++		if a.file.Close() != nil {
++			a.err = errRecoveryAudit
++		}
++		a.closed = true
++	}
++	return a.err
++}
++
++func NewRecoveryRegistry(workers []RecoveryWorker) (*RecoveryRegistry, error) {
++	if len(workers) < 1 || len(workers) > 2 {
++		return nil, errors.New("recovery requires one or two trusted workers")
++	}
++	r := &RecoveryRegistry{active: make(map[string]*recoverySession)}
++	seen := map[string]bool{}
++	for _, w := range workers {
++		u, err := url.Parse(w.Endpoint)
++		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || seen[w.PodUID] {
++			return nil, errors.New("invalid recovery worker")
++		}
++		m, err := r.guard.Register(w.PodUID)
++		if err != nil {
++			return nil, err
++		}
++		seen[w.PodUID] = true
++		r.workers = append(r.workers, recoveryWorker{m, strings.TrimSuffix(w.Endpoint, "/")})
++	}
++	return r, nil
++}
++
++func (r *RecoveryRegistry) ActiveRequests() int {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return len(r.active)
++}
++
++// Accept delivers an owner-tagged callback to the same serialized acceptance
++// path as transport frames. A stale callback cannot write client bytes.
++func (r *RecoveryRegistry) Accept(ctx context.Context, owner protection.Owner, data []byte) error {
++	r.mu.Lock()
++	session := r.active[owner.RequestID]
++	r.mu.Unlock()
++	if session == nil {
++		return protection.ErrRequestEnded
++	}
++	e := recoveryEvent{owner: owner, data: append([]byte(nil), data...), ack: make(chan error, 1)}
++	select {
++	case session.q <- e:
++	case <-session.done:
++		return protection.ErrRequestEnded
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++	select {
++	case err := <-e.ack:
++		return err
++	case <-session.done:
++		return protection.ErrRequestEnded
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++}
++
++type recoveryTokens []int
++
++func (ids *recoveryTokens) UnmarshalJSON(data []byte) error {
++	var values []json.RawMessage
++	if err := json.Unmarshal(data, &values); err != nil {
++		return err
++	}
++	if values == nil {
++		return errors.New("missing token IDs")
++	}
++	out := make(recoveryTokens, 0, len(values))
++	for _, v := range values {
++		var id int
++		if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
++			return errors.New("null token ID")
++		}
++		if err := json.Unmarshal(v, &id); err != nil {
++			return err
++		}
++		if id < 0 {
++			return errors.New("negative token ID")
++		}
++		out = append(out, id)
++	}
++	*ids = out
++	return nil
++}
++
++type recoveryChoice struct {
++	Index          int              `json:"index"`
++	Text           string           `json:"text"`
++	IDs            recoveryTokens   `json:"token_ids"`
++	Prompt         *recoveryTokens  `json:"prompt_token_ids,omitempty"`
++	Finish         *string          `json:"finish_reason"`
++	StopReason     json.RawMessage  `json:"stop_reason"`
++	Logprobs       json.RawMessage  `json:"logprobs"`
++	WeightVersions *json.RawMessage `json:"weight_versions,omitempty"`
++}
++type recoveryFrame struct {
++	Created           int64            `json:"created,omitempty"`
++	Model             string           `json:"model,omitempty"`
++	SystemFingerprint json.RawMessage  `json:"system_fingerprint,omitempty"`
++	ID                string           `json:"id"`
++	Object            string           `json:"object"`
++	Choices           []recoveryChoice `json:"choices"`
++	Usage             any              `json:"usage,omitempty"`
++	KVTransferParams  *json.RawMessage `json:"kv_transfer_params,omitempty"`
++}
++
++func recoveryInput(rc *pipeline.RequestContext) (map[string]any, []int, int, error) {
++	bad := func() (map[string]any, []int, int, error) {
++		return nil, nil, 0, fmt.Errorf("recovery supports deterministic token-input streaming completions only: %w", pipeline.ErrBadRequest)
++	}
++	if rc.OriginalPath != reqcommon.PathCompletions || !rc.Stream {
++		return bad()
++	}
++	var raw map[string]json.RawMessage
++	if json.Unmarshal(rc.OriginalBody, &raw) != nil {
++		return bad()
++	}
++	allowed := map[string]bool{"model": true, "prompt": true, "stream": true, "max_tokens": true, "temperature": true, "n": true, "presence_penalty": true, "frequency_penalty": true, "repetition_penalty": true, "kv_transfer_params": true}
++	for k, v := range raw {
++		if bytes.Equal(bytes.TrimSpace(v), []byte("null")) || !allowed[k] {
++			return bad()
++		}
++	}
++	var prompt recoveryTokens
++	var budget int
++	var temperature float64
++	if json.Unmarshal(raw["prompt"], &prompt) != nil || len(prompt) == 0 || len(prompt) > 65536 || json.Unmarshal(raw["max_tokens"], &budget) != nil || budget < 1 || budget > 8192 || json.Unmarshal(raw["temperature"], &temperature) != nil || temperature != 0 {
++		return bad()
++	}
++	for _, id := range prompt {
++		if id < 0 {
++			return bad()
++		}
++	}
++	for k, want := range map[string]float64{"n": 1, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1} {
++		if b, ok := raw[k]; ok {
++			var v float64
++			if json.Unmarshal(b, &v) != nil || v != want {
++				return bad()
++			}
++		}
++	}
++	var body map[string]any
++	if json.Unmarshal(rc.OriginalBody, &body) != nil {
++		return bad()
++	}
++	delete(body, reqcommon.FieldKVTransferParams)
++	body["return_token_ids"] = true
++	return body, prompt, budget, nil
++}
++
++func recoveryRead(ctx context.Context, body io.ReadCloser, owner protection.Owner, q chan<- recoveryEvent) {
++	defer body.Close()
++	send := func(e recoveryEvent) bool {
++		select {
++		case q <- e:
++			return true
++		case <-ctx.Done():
++			return false
++		}
++	}
++	scanner := bufio.NewScanner(body)
++	// A replacement echo includes accepted generated IDs. Echo plus delta is
++	// bounded by 65536 + 8192 IDs; at 20 bytes per nonnegative 64-bit ID and
++	// separator, 2 MiB leaves over 600 KiB for text, metadata and SSE framing.
++	// Larger serialized lines remain unsupported and fail closed.
++	scanner.Buffer(make([]byte, 4096), 2*1024*1024)
++	for scanner.Scan() {
++		line := scanner.Text()
++		if line == "" {
++			continue
++		}
++		if !strings.HasPrefix(line, "data: ") {
++			send(recoveryEvent{owner: owner, err: errors.New("invalid SSE frame")})
++			return
++		}
++		if !send(recoveryEvent{owner: owner, data: []byte(strings.TrimPrefix(line, "data: "))}) {
++			return
++		}
++	}
++	err := scanner.Err()
++	if err == nil {
++		err = io.ErrUnexpectedEOF
++	}
++	send(recoveryEvent{owner: owner, err: err})
++}
++
++func (s *DecodeStep) executeRecovery(ctx context.Context, rc *pipeline.RequestContext) (resultErr error) {
++	body, prompt, budget, err := recoveryInput(rc)
++	if err != nil {
++		return err
++	}
++	registry := s.recovery
++	requestID := uuid.NewString()
++	logicalID := "cmpl-" + requestID
++	q := make(chan recoveryEvent, 8)
++	session := &recoverySession{q: q, done: make(chan struct{})}
++	registry.mu.Lock()
++	registry.active[requestID] = session
++	registry.mu.Unlock()
++	defer func() {
++		registry.mu.Lock()
++		delete(registry.active, requestID)
++		close(session.done)
++		registry.mu.Unlock()
++	}()
++	var owner protection.Owner
++	defer func() {
++		if owner.Epoch != 0 {
++			_ = registry.guard.End(owner)
++		}
++	}()
++	generated := []int{}
++	position := uint64(0)
++	started := false
++	finished := false
++	writer := http.NewResponseController(rc.ResponseWriter)
++	clientWriteFailed := false
++	audit := func(event recoveryAuditEvent) error {
++		event.LogicalID = logicalID
++		event.AcceptedCount = len(generated)
++		return registry.Audit.record(event)
++	}
++	ownerEvent := func(kind string, o protection.Owner) recoveryAuditEvent {
++		event := recoveryAuditEvent{Event: kind, Epoch: o.Epoch}
++		// Rejected callbacks can contain unissued, arbitrary identity strings.
++		for _, w := range registry.workers {
++			if o.Member == w.member {
++				event.PodUID, event.Incarnation = w.member.PodUID, w.member.Incarnation
++				break
++			}
++		}
++		return event
++	}
++	defer func() {
++		outcome := "failed"
++		switch {
++		case errors.Is(resultErr, errRecoveryAudit):
++			outcome = "audit_failed"
++		case ctx.Err() != nil:
++			outcome = "canceled"
++		case clientWriteFailed:
++			outcome = "client_write_failed"
++		case resultErr == nil && finished:
++			outcome = "complete"
++		}
++		event := ownerEvent("final", owner)
++		event.Result = outcome
++		if audit(event) != nil {
++			resultErr = errRecoveryAudit
++		}
++		if started && errors.Is(resultErr, errRecoveryAudit) {
++			resultErr = &pipeline.UpstreamStreamedError{Step: DecodeStepName, StatusCode: 502, Cause: errRecoveryAudit}
++		}
++	}()
++	if err := audit(recoveryAuditEvent{Event: "request"}); err != nil {
++		return err
++	}
++	defer func() { _ = writer.SetWriteDeadline(time.Time{}) }()
++	write := func(data []byte) error {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		_ = writer.SetWriteDeadline(time.Now().Add(5 * time.Second))
++		if !started {
++			rc.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
++			started = true
++		}
++		n, err := rc.ResponseWriter.Write(data)
++		if err == nil && n != len(data) {
++			err = io.ErrShortWrite
++		}
++		if err != nil {
++			clientWriteFailed = true
++			return err
++		}
++		err = writer.Flush()
++		if err != nil {
++			clientWriteFailed = true
++		}
++		return err
++	}
++	emit := func(f recoveryFrame) error {
++		f.ID = logicalID
++		f.Object = "text_completion"
++		b, err := json.Marshal(f)
++		if err != nil {
++			return err
++		}
++		return write(append(append([]byte("data: "), b...), []byte("\n\n")...))
++	}
++	terminalError := func() error {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		if err := write([]byte("data: {\"error\":{\"message\":\"recompute recovery failed\"}}\n\ndata: [DONE]\n\n")); err != nil {
++			return &pipeline.UpstreamStreamedError{Step: DecodeStepName, StatusCode: 502}
++		}
++		return &pipeline.UpstreamStreamedError{Step: DecodeStepName, StatusCode: 502}
++	}
++	for attempt, w := range registry.workers {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		if attempt > 0 {
++			if err := registry.guard.Fence(owner); err != nil {
++				return terminalError()
++			}
++			if err := audit(ownerEvent("fence", owner)); err != nil {
++				return err
++			}
++		}
++		owner, err = registry.guard.Assign(requestID, w.member)
++		if err != nil {
++			return terminalError()
++		}
++		if registry.ObserveAttempt != nil {
++			registry.ObserveAttempt(owner)
++		}
++		expected := append(append([]int(nil), prompt...), generated...)
++		body[reqcommon.FieldPrompt] = expected
++		body["max_tokens"] = budget - len(generated)
++		delete(body, reqcommon.FieldKVTransferParams)
++		rc.PrefillCachedTokens = nil
++		payload, _ := json.Marshal(body)
++		// Stall bound, not a total deadline: the timer cancels the attempt only when no token has been
++		// accepted for recoveryAttemptStall (covers connect, headers, prefill and every inter-token gap).
++		attemptCtx, cancelAttempt := context.WithCancel(ctx)
++		stall := time.AfterFunc(recoveryAttemptStall, cancelAttempt)
++		cancel := func() { stall.Stop(); cancelAttempt() }
++		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, w.endpoint+reqcommon.PathCompletions, bytes.NewReader(payload))
++		if err != nil {
++			cancel()
++			return terminalError()
++		}
++		req.Header.Set("Content-Type", reqcommon.ContentTypeJSON)
++		transport := s.gwClient.Transport()
++		if transport == nil {
++			transport = http.DefaultTransport
++		}
++		event := ownerEvent("upstream_request", owner)
++		event.PromptIDs, event.RemainingBudget = expected, budget-len(generated)
++		if err := audit(event); err != nil {
++			cancel()
++			return err
++		}
++		resp, err := transport.RoundTrip(req)
++		if err != nil {
++			cancel()
++			event := ownerEvent("attempt_failed", owner)
++			event.Reason = "upstream_transport"
++			if err := audit(event); err != nil {
++				return err
++			}
++			continue
++		}
++		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
++			cancel()
++			_ = resp.Body.Close()
++			event := ownerEvent("attempt_failed", owner)
++			event.Reason = "upstream_status"
++			if err := audit(event); err != nil {
++				return err
++			}
++			continue
++		}
++		if err := audit(ownerEvent("upstream_response", owner)); err != nil {
++			cancel()
++			_ = resp.Body.Close()
++			return err
++		}
++		go recoveryRead(attemptCtx, resp.Body, owner, q)
++		first := true
++		var finish *string
++		retry := false
++		retryReason := "upstream_stream"
++		for !retry {
++			select {
++			case <-ctx.Done():
++				cancel()
++				_ = resp.Body.Close()
++				return ctx.Err()
++			case <-attemptCtx.Done():
++				retryReason = "attempt_timeout"
++				retry = true
++			case e := <-q:
++				acceptErr := error(nil)
++				if e.owner != owner || registry.guard.Check(e.owner) != nil {
++					acceptErr = protection.ErrStaleOwner
++					event := ownerEvent("stale_rejected", e.owner)
++					event.CurrentEpoch = owner.Epoch
++					if err := audit(event); err != nil {
++						acceptErr = err
++					}
++				} else if e.err != nil {
++					retry = true
++				} else if isUpstreamErrorFrame(e.data) {
++					// The owning worker reported an in-band engine error (vLLM sends one when its engine dies, e.g. on
++					// SIGTERM during Pod deletion: GKE 20261128T2032Z delete trials 4-6). No token is taken from the
++					// frame; it is an attempt failure like a broken stream, so recover from the committed prefix.
++					retry = true
++					retryReason = "upstream_error"
++				} else if string(e.data) == "[DONE]" {
++					if finish == nil {
++						acceptErr = errors.New("DONE without finish")
++					} else {
++						f := recoveryFrame{Choices: []recoveryChoice{{Index: 0, IDs: []int{}, Finish: finish}}, Usage: map[string]int{"prompt_tokens": len(prompt), "completion_tokens": len(generated), "total_tokens": len(prompt) + len(generated)}}
++						acceptErr = emit(f)
++						if acceptErr == nil {
++							acceptErr = write([]byte("data: [DONE]\n\n"))
++						}
++						finished = acceptErr == nil
++					}
++				} else {
++					var f recoveryFrame
++					decoder := json.NewDecoder(bytes.NewReader(e.data))
++					decoder.DisallowUnknownFields()
++					acceptErr = decoder.Decode(&f)
++					if acceptErr == nil {
++						var trailing any
++						if decoder.Decode(&trailing) != io.EOF {
++							acceptErr = errors.New("trailing frame data")
++						}
++					}
++					if acceptErr == nil && (len(f.Choices) != 1 || f.Choices[0].Index != 0 || f.Choices[0].IDs == nil || finish != nil || f.KVTransferParams != nil || f.Choices[0].WeightVersions != nil) {
++						acceptErr = errors.New("invalid token-aware frame")
++					}
++					if acceptErr == nil {
++						c := &f.Choices[0]
++						if (first && c.Prompt == nil) || (c.Prompt != nil && !reflect.DeepEqual([]int(*c.Prompt), expected)) {
++							acceptErr = errors.New("invalid prompt token IDs")
++						}
++						if len(c.StopReason) > 0 && !bytes.Equal(bytes.TrimSpace(c.StopReason), []byte("null")) {
++							var token int
++							var stop string
++							if json.Unmarshal(c.StopReason, &token) != nil && json.Unmarshal(c.StopReason, &stop) != nil {
++								acceptErr = errors.New("invalid stop reason")
++							}
++						}
++						if len(generated)+len(c.IDs) > budget || (c.Text != "" && len(c.IDs) == 0) || (len(c.Logprobs) > 0 && string(c.Logprobs) != "null") {
++							acceptErr = errors.New("invalid token frame budget")
++						}
++						for _, id := range c.IDs {
++							if id < 0 {
++								acceptErr = errors.New("invalid token ID")
++							}
++						}
++						if c.Finish != nil && *c.Finish != "stop" && *c.Finish != "length" {
++							acceptErr = errors.New("invalid finish")
++						}
++						if acceptErr == nil {
++							acceptErr = registry.guard.Commit(owner, position)
++							if acceptErr == nil {
++								position++
++								stall.Reset(recoveryAttemptStall) // progress: re-arm the stall bound
++								generated = append(generated, c.IDs...)
++								first = false
++								finish = c.Finish
++								c.Finish = nil
++								c.Prompt = nil
++								f.Usage = nil
++								event := ownerEvent("accepted", owner)
++								ids := []int(c.IDs)
++								committedPosition := position - 1
++								event.TokenIDs, event.Position = &ids, &committedPosition
++								if finish != nil {
++									event.Finish = *finish
++								}
++								acceptErr = audit(event)
++								if acceptErr == nil {
++									acceptErr = emit(f)
++								}
++							}
++						}
++					}
++				}
++				if e.ack != nil {
++					e.ack <- acceptErr
++				}
++				if errors.Is(acceptErr, protection.ErrStaleOwner) {
++					continue
++				}
++				if acceptErr != nil {
++					cancel()
++					_ = resp.Body.Close()
++					if errors.Is(acceptErr, errRecoveryAudit) {
++						return acceptErr
++					}
++					if clientWriteFailed {
++						return &pipeline.UpstreamStreamedError{Step: DecodeStepName, StatusCode: 502}
++					}
++					return terminalError()
++				}
++				if finished {
++					cancel()
++					_ = resp.Body.Close()
++					return nil
++				}
++			}
++		}
++		cancel()
++		_ = resp.Body.Close()
++		event = ownerEvent("attempt_failed", owner)
++		event.Reason = retryReason
++		if err := audit(event); err != nil {
++			return err
++		}
++		if finish != nil || len(generated) >= budget {
++			return terminalError()
++		}
++	}
++	return terminalError()
++}
++
++// isUpstreamErrorFrame reports whether an SSE data payload is exactly an OpenAI-style error object
++// ({"error":{"message":"...",...}}) and nothing else. Anything mixed or malformed stays an invalid frame (fail closed).
++func isUpstreamErrorFrame(data []byte) bool {
++	var top map[string]json.RawMessage
++	if json.Unmarshal(data, &top) != nil || len(top) != 1 {
++		return false
++	}
++	raw, ok := top["error"]
++	if !ok {
++		return false
++	}
++	var body map[string]json.RawMessage
++	if json.Unmarshal(raw, &body) != nil {
++		return false
++	}
++	var msg string
++	m, ok := body["message"]
++	return ok && json.Unmarshal(m, &msg) == nil
++}
+diff --git a/pkg/coordinator/steps/recovery_audit_test.go b/pkg/coordinator/steps/recovery_audit_test.go
+new file mode 100644
+index 00000000..b15d925f
+--- /dev/null
++++ b/pkg/coordinator/steps/recovery_audit_test.go
+@@ -0,0 +1,349 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package steps
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/protection"
++	"github.com/stretchr/testify/require"
++)
++
++type auditFaultFile struct {
++	bytes.Buffer
++	writes int
++	failAt int
++	mode   string
++}
++
++func (f *auditFaultFile) Write(b []byte) (int, error) {
++	f.writes++
++	if f.writes == f.failAt {
++		switch f.mode {
++		case "short":
++			return len(b) / 2, nil
++		case "partial":
++			return len(b) / 2, errors.New("SECRET-ERROR")
++		case "write":
++			return 0, errors.New("SECRET-ERROR")
++		}
++	}
++	return f.Buffer.Write(b)
++}
++func (f *auditFaultFile) Sync() error {
++	if f.mode == "sync" {
++		return errors.New("SECRET-ERROR")
++	}
++	return nil
++}
++func (f *auditFaultFile) Close() error {
++	if f.mode == "close" {
++		return errors.New("SECRET-ERROR")
++	}
++	return nil
++}
++
++func TestRecoveryAuditSinkSafety(t *testing.T) {
++	dir := t.TempDir()
++	target := filepath.Join(dir, "keep")
++	require.NoError(t, os.WriteFile(target, []byte("keep-private"), 0600))
++	link := filepath.Join(dir, "link")
++	require.NoError(t, os.Symlink(target, link))
++	fifo := filepath.Join(dir, "fifo")
++	require.NoError(t, syscall.Mkfifo(fifo, 0600))
++	for _, path := range []string{"relative.jsonl", target, link, fifo, dir, filepath.Join(dir, "missing", "audit"), "/dev/null"} {
++		start := time.Now()
++		_, err := NewRecoveryAudit(path)
++		require.ErrorIs(t, err, errRecoveryAudit)
++		require.Less(t, time.Since(start), time.Second)
++		require.NotContains(t, err.Error(), path)
++	}
++	data, err := os.ReadFile(target)
++	require.NoError(t, err)
++	require.Equal(t, "keep-private", string(data))
++	path := filepath.Join(dir, "new.jsonl")
++	a, err := NewRecoveryAudit(path)
++	require.NoError(t, err)
++	require.NoError(t, a.record(recoveryAuditEvent{Event: "request", LogicalID: "cmpl-test"}))
++	require.NoError(t, a.Close())
++	require.NoError(t, a.Close())
++	require.ErrorIs(t, a.record(recoveryAuditEvent{}), errRecoveryAudit)
++	info, err := os.Stat(path)
++	require.NoError(t, err)
++	require.True(t, info.Mode().IsRegular())
++	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
++}
++
++func TestRecoveryAuditSinkBoundsAndErrors(t *testing.T) {
++	for _, mode := range []string{"write", "short", "partial", "sync", "close", "bytes", "events"} {
++		t.Run(mode, func(t *testing.T) {
++			file := &auditFaultFile{mode: mode, failAt: 1}
++			a := &RecoveryAudit{file: file, remaining: recoveryAuditMaxBytes}
++			if mode == "bytes" {
++				a.remaining = 1
++			}
++			if mode == "events" {
++				a.seq = recoveryAuditMaxEvents
++			}
++			err := a.record(recoveryAuditEvent{Event: "request"})
++			if mode == "close" {
++				require.NoError(t, err)
++				err = a.Close()
++			}
++			require.ErrorIs(t, err, errRecoveryAudit)
++			require.NotContains(t, err.Error(), "SECRET")
++			before := file.writes
++			require.ErrorIs(t, a.record(recoveryAuditEvent{}), errRecoveryAudit)
++			require.Equal(t, before, file.writes)
++			if mode == "bytes" || mode == "events" {
++				require.Zero(t, file.writes)
++			}
++		})
++	}
++	file := &auditFaultFile{}
++	a := &RecoveryAudit{file: file, remaining: recoveryAuditMaxBytes}
++	// Exercise the actual fixed global byte ceiling, not only an injected limit.
++	ids := make([]int, 65536)
++	for i := range ids {
++		ids[i] = int(^uint(0) >> 1)
++	}
++	for a.record(recoveryAuditEvent{Event: "upstream_request", PromptIDs: ids}) == nil {
++	}
++	require.LessOrEqual(t, file.Len(), recoveryAuditMaxBytes)
++	require.Greater(t, file.Len(), 0)
++	require.True(t, strings.HasSuffix(file.String(), "\n"))
++}
++
++// The handler must recognize any audit failure after bytes were written as
++// already streamed; otherwise it can append a second, invalid response body.
++func TestRecoveryAuditFailureAfterOutputIsStreamedError(t *testing.T) {
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"text\":\"a\",\"token_ids\":[11],\"prompt_token_ids\":[1,2],\"finish_reason\":null}]}\n\n")
++	}))
++	defer backend.Close()
++	var replacementCalls atomic.Int32
++	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { replacementCalls.Add(1); w.WriteHeader(500) }))
++	defer replacement.Close()
++	registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}, {PodUID: "b", Endpoint: replacement.URL}})
++	require.NoError(t, err)
++	file := &auditFaultFile{mode: "write", failAt: 5} // fail recording transport EOF, after the first accepted output
++	registry.Audit = &RecoveryAudit{file: file, remaining: recoveryAuditMaxBytes}
++	writer := httptest.NewRecorder()
++	err = recoveryTestStep(t, registry, backend.URL).Execute(context.Background(), recoveryTestContext(writer))
++	require.ErrorIs(t, err, errRecoveryAudit)
++	var streamed *pipeline.UpstreamStreamedError
++	require.ErrorAs(t, err, &streamed)
++	require.Zero(t, replacementCalls.Load())
++	require.Contains(t, writer.Body.String(), `"token_ids":[11]`)
++	require.NotContains(t, writer.Body.String(), "[DONE]")
++	require.NotContains(t, writer.Body.String(), `"error"`)
++	require.NotContains(t, file.String(), "SECRET")
++	require.Zero(t, registry.ActiveRequests())
++}
++
++func TestRecoveryAuditFailedResult(t *testing.T) {
++	for _, mode := range []string{"protocol", "client-write"} {
++		t.Run(mode, func(t *testing.T) {
++			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				if mode == "protocol" {
++					fmt.Fprint(w, "data: {\"SECRET\":\"PRIVATE\"}\n\n")
++					return
++				}
++				fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"text\":\"PRIVATE\",\"token_ids\":[11],\"prompt_token_ids\":[1,2]}]}\n\n")
++			}))
++			defer backend.Close()
++			registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}})
++			require.NoError(t, err)
++			path := filepath.Join(t.TempDir(), "audit.jsonl")
++			registry.Audit, err = NewRecoveryAudit(path)
++			require.NoError(t, err)
++			defer registry.Audit.Close()
++			var writer http.ResponseWriter = httptest.NewRecorder()
++			if mode == "client-write" {
++				writer = &recoveryFaultWriter{header: make(http.Header), mode: "short-write"}
++			}
++			err = recoveryTestStep(t, registry, backend.URL).Execute(context.Background(), recoveryTestContext(writer))
++			require.Error(t, err)
++			events := auditEvents(t, path)
++			outcome := "failed"
++			if mode == "client-write" {
++				outcome = "client_write_failed"
++			}
++			require.Equal(t, outcome, events[len(events)-1].Result)
++			data, err := os.ReadFile(path)
++			require.NoError(t, err)
++			require.NotContains(t, string(data), "PRIVATE")
++			require.NotContains(t, string(data), "SECRET")
++		})
++	}
++}
++
++func TestRecoveryAuditUnavailablePreventsBackend(t *testing.T) {
++	var calls atomic.Int32
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(500) }))
++	defer backend.Close()
++	for _, mode := range []string{"bytes", "write", "closed"} {
++		t.Run(mode, func(t *testing.T) {
++			registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}})
++			require.NoError(t, err)
++			file := &auditFaultFile{mode: mode, failAt: 1}
++			a := &RecoveryAudit{file: file, remaining: recoveryAuditMaxBytes}
++			if mode == "bytes" {
++				a.remaining = 1
++			}
++			if mode == "closed" {
++				require.NoError(t, a.Close())
++			}
++			registry.Audit = a
++			writer := httptest.NewRecorder()
++			err = recoveryTestStep(t, registry, backend.URL).Execute(context.Background(), recoveryTestContext(writer))
++			require.ErrorIs(t, err, errRecoveryAudit)
++			require.Zero(t, calls.Load())
++			require.Empty(t, writer.Body.String())
++			require.Zero(t, registry.ActiveRequests())
++		})
++	}
++}
++
++func auditEvents(t *testing.T, path string) []recoveryAuditEvent {
++	t.Helper()
++	data, err := os.ReadFile(path)
++	require.NoError(t, err)
++	var events []recoveryAuditEvent
++	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
++		var e recoveryAuditEvent
++		require.NoError(t, json.Unmarshal(line, &e))
++		events = append(events, e)
++	}
++	return events
++}
++
++func TestRecoveryAuditStaleAndCancellation(t *testing.T) {
++	for _, cancelRequest := range []bool{false, true} {
++		t.Run(fmt.Sprint(cancelRequest), func(t *testing.T) {
++			owners := make(chan protection.Owner, 2)
++			var registry *RecoveryRegistry
++			entered := make(chan struct{})
++			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"text\":\"PRIVATE\",\"token_ids\":[11],\"prompt_token_ids\":[1,2]}]}\n\n")
++			}))
++			defer first.Close()
++			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				w.(http.Flusher).Flush()
++				old, current := <-owners, <-owners
++				callbackCtx, cancel := context.WithTimeout(r.Context(), time.Second)
++				defer cancel()
++				err := registry.Accept(callbackCtx, old, []byte(`{"SECRET":"STALE","choices":[{"index":0,"text":"STALE","token_ids":[999]}]}`))
++				if !errors.Is(err, protection.ErrStaleOwner) {
++					t.Errorf("stale error=%v", err)
++				}
++				if current.Epoch != old.Epoch+1 {
++					t.Error("epoch did not increase")
++				}
++				unissued := current
++				unissued.Member.PodUID = "http://user:PRIVATE-CREDENTIAL@secret"
++				if err := registry.Accept(callbackCtx, unissued, []byte("SECRET")); !errors.Is(err, protection.ErrStaleOwner) {
++					t.Errorf("unissued owner accepted: %v", err)
++				}
++				close(entered)
++				if cancelRequest {
++					<-r.Context().Done()
++					return
++				}
++				fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"text\":\"PRIVATE\",\"token_ids\":[12],\"prompt_token_ids\":[1,2,11],\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
++			}))
++			defer second.Close()
++			var err error
++			registry, err = NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: first.URL}, {PodUID: "b", Endpoint: second.URL}})
++			require.NoError(t, err)
++			registry.ObserveAttempt = func(o protection.Owner) { owners <- o }
++			path := filepath.Join(t.TempDir(), "audit.jsonl")
++			registry.Audit, err = NewRecoveryAudit(path)
++			require.NoError(t, err)
++			defer registry.Audit.Close()
++			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++			defer cancel()
++			writer := httptest.NewRecorder()
++			done := make(chan error, 1)
++			go func() { done <- recoveryTestStep(t, registry, first.URL).Execute(ctx, recoveryTestContext(writer)) }()
++			select {
++			case <-entered:
++			case <-ctx.Done():
++				t.Fatal("replacement was not reached")
++			}
++			if cancelRequest {
++				cancel()
++			}
++			select {
++			case err = <-done:
++			case <-time.After(time.Second):
++				t.Fatal("request did not end")
++			}
++			if cancelRequest {
++				require.ErrorIs(t, err, context.Canceled)
++			} else {
++				require.NoError(t, err)
++			}
++			require.Zero(t, registry.ActiveRequests())
++			events := auditEvents(t, path)
++			var stale int
++			var accepted []int
++			for _, e := range events {
++				if e.Event == "stale_rejected" {
++					stale++
++					if e.PodUID == "a" {
++						require.Equal(t, uint64(1), e.Epoch)
++					}
++					require.Equal(t, uint64(2), e.CurrentEpoch)
++				}
++				if e.Event == "accepted" {
++					accepted = append(accepted, (*e.TokenIDs)...)
++				}
++			}
++			require.GreaterOrEqual(t, stale, 1)
++			require.NotContains(t, accepted, 999)
++			outcome := "complete"
++			if cancelRequest {
++				outcome = "canceled"
++			}
++			require.Equal(t, outcome, events[len(events)-1].Result)
++			data, err := os.ReadFile(path)
++			require.NoError(t, err)
++			for _, bad := range []string{"PRIVATE", "SECRET", "STALE", first.URL, second.URL} {
++				require.NotContains(t, string(data), bad)
++			}
++		})
++	}
++}
+diff --git a/pkg/coordinator/steps/recovery_error_frame_test.go b/pkg/coordinator/steps/recovery_error_frame_test.go
+new file mode 100644
+index 00000000..a9ba2ccf
+--- /dev/null
++++ b/pkg/coordinator/steps/recovery_error_frame_test.go
+@@ -0,0 +1,121 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package steps
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// Captured on GKE 20261128T2032Z (vLLM 0.33.0 answering SIGTERM during Pod deletion).
++const vllmEngineErrorFrame = `{"error": {"message": "The server had an error while processing your request.", "type": "InternalServerError", "param": null, "code": 500}}`
++
++func runErrorFrame(t *testing.T, frame string) (string, error, int32, string, []byte) {
++	t.Helper()
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		fmt.Fprint(w, tokenFrame(0, 4))
++		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", frame)
++	}))
++	defer backend.Close()
++	var calls atomic.Int32
++	var body []byte
++	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		body, _ = io.ReadAll(r.Body)
++		w.Header().Set("Content-Type", "text/event-stream")
++		for i := 1; i < 4; i++ {
++			finish, prompt := "null", ""
++			if i == 1 {
++				prompt = `,"prompt_token_ids":[1,2,100]`
++			}
++			if i == 3 {
++				finish = `"length"`
++			}
++			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"text\":\"t\",\"token_ids\":[%d]%s,\"finish_reason\":%s}]}\n\n", 100+i, prompt, finish)
++		}
++		fmt.Fprint(w, "data: [DONE]\n\n")
++	}))
++	defer replacement.Close()
++	registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}, {PodUID: "b", Endpoint: replacement.URL}})
++	require.NoError(t, err)
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	registry.Audit, err = NewRecoveryAudit(path)
++	require.NoError(t, err)
++	defer registry.Audit.Close()
++	writer := httptest.NewRecorder()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	err = recoveryTestStep(t, registry, backend.URL).Execute(ctx, stallContext(writer, 4))
++	reason := ""
++	for _, e := range auditEvents(t, path) {
++		if e.Event == "attempt_failed" {
++			reason = e.Reason
++		}
++	}
++	require.Zero(t, registry.ActiveRequests(), "request registration leaked")
++	return writer.Body.String(), err, calls.Load(), reason, body
++}
++
++func TestRecoveryUpstreamErrorFrameRecovers(t *testing.T) {
++	out, err, calls, reason, body := runErrorFrame(t, vllmEngineErrorFrame)
++	require.NoError(t, err, out)
++	require.Equal(t, int32(1), calls, "error frame must fail over exactly once")
++	require.Equal(t, "upstream_error", reason)
++	var req struct {
++		Prompt    []int `json:"prompt"`
++		MaxTokens int   `json:"max_tokens"`
++	}
++	require.NoError(t, json.Unmarshal(body, &req))
++	require.Equal(t, []int{1, 2, 100}, req.Prompt, "replacement must continue from the committed prefix")
++	require.Equal(t, 3, req.MaxTokens)
++	for i := 0; i < 4; i++ {
++		require.Equal(t, 1, strings.Count(out, fmt.Sprintf(`"token_ids":[%d]`, 100+i)), "token %d must be delivered exactly once: %s", i, out)
++	}
++	require.Equal(t, 1, strings.Count(out, `"finish_reason":"length"`), out)
++	require.Equal(t, 1, strings.Count(out, "data: [DONE]"), out)
++	require.NotContains(t, out, `"error"`, "upstream error must not reach the client")
++}
++
++func TestRecoveryMalformedErrorFramesStayFailClosed(t *testing.T) {
++	cases := map[string]string{
++		"error-string":       `{"error":"boom"}`,
++		"error-no-message":   `{"error":{"type":"InternalServerError"}}`,
++		"error-mixed-tokens": `{"error":{"message":"x"},"choices":[{"index":0,"text":"t","token_ids":[101],"finish_reason":null}]}`,
++		"message-not-string": `{"error":{"message":5}}`,
++	}
++	for name, frame := range cases {
++		t.Run(name, func(t *testing.T) {
++			out, err, calls, _, _ := runErrorFrame(t, frame)
++			require.Error(t, err)
++			require.Zero(t, calls, "malformed frame must not trigger recovery")
++			require.Contains(t, out, "recompute recovery failed")
++			require.NotContains(t, out, `"token_ids":[101]`)
++		})
++	}
++}
+diff --git a/pkg/coordinator/steps/recovery_lifecycle_test.go b/pkg/coordinator/steps/recovery_lifecycle_test.go
+new file mode 100644
+index 00000000..47353811
+--- /dev/null
++++ b/pkg/coordinator/steps/recovery_lifecycle_test.go
+@@ -0,0 +1,126 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package steps
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/protection"
++)
++
++func recoveryTestContext(w http.ResponseWriter) *pipeline.RequestContext {
++	return &pipeline.RequestContext{
++		OriginalPath:   reqcommon.PathCompletions,
++		OriginalBody:   []byte(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":2,"temperature":0}`),
++		Stream:         true,
++		ResponseWriter: w,
++	}
++}
++
++func recoveryTestStep(t *testing.T, registry *RecoveryRegistry, endpoint string) pipeline.Step {
++	t.Helper()
++	step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: endpoint}), map[string]any{
++		ParamRecomputeRecovery: true, ParamRecoveryRegistry: registry,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return step
++}
++
++func TestRecoveryCallbackReturnsWhenRequestEnds(t *testing.T) {
++	backendEntered := make(chan struct{})
++	releaseBackend := make(chan struct{})
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		close(backendEntered)
++		// Withhold headers so Execute cannot consume its callback queue.
++		select {
++		case <-r.Context().Done():
++		case <-releaseBackend:
++		}
++	}))
++	defer backend.Close()
++	defer close(releaseBackend)
++	registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "held", Endpoint: backend.URL}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	owners := make(chan protection.Owner, 1)
++	registry.ObserveAttempt = func(owner protection.Owner) { owners <- owner }
++	step := recoveryTestStep(t, registry, backend.URL)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	executed := make(chan error, 1)
++	go func() { executed <- step.Execute(ctx, recoveryTestContext(httptest.NewRecorder())) }()
++	var owner protection.Owner
++	select {
++	case owner = <-owners:
++	case <-time.After(2 * time.Second):
++		t.Fatal("attempt did not start")
++	}
++	select {
++	case <-backendEntered:
++	case <-time.After(2 * time.Second):
++		t.Fatal("backend did not receive request")
++	}
++	callbackCtx, cancelCallback := context.WithCancel(context.Background())
++	defer cancelCallback() // Cleanup only: the callback has no deadline.
++	callback := make(chan error, 1)
++	go func() { callback <- registry.Accept(callbackCtx, owner, []byte("unused")) }()
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		registry.mu.Lock()
++		queued := len(registry.active[owner.RequestID].q)
++		registry.mu.Unlock()
++		if queued == 1 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("callback did not enqueue")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	cancel()
++	select {
++	case err := <-executed:
++		if !errors.Is(err, context.Canceled) {
++			t.Fatalf("Execute error = %v, want cancellation", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("Execute did not stop")
++	}
++	if got := registry.ActiveRequests(); got != 0 {
++		t.Fatalf("ActiveRequests = %d, want 0", got)
++	}
++	select {
++	case err := <-callback:
++		if !errors.Is(err, protection.ErrRequestEnded) {
++			t.Fatalf("callback error = %v, want ErrRequestEnded", err)
++		}
++	case <-time.After(300 * time.Millisecond):
++		t.Fatal("callback still blocked after Execute returned and ActiveRequests reached zero")
++	}
++}
+diff --git a/pkg/coordinator/steps/recovery_native_metadata_test.go b/pkg/coordinator/steps/recovery_native_metadata_test.go
+new file mode 100644
+index 00000000..2c9d79ff
+--- /dev/null
++++ b/pkg/coordinator/steps/recovery_native_metadata_test.go
+@@ -0,0 +1,139 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package steps
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// Source-derived, not a captured engine response: installed vLLM 0.33.0,
++// entrypoints/openai/completion/protocol.py:725-760 and serving.py:438-487.
++// The streaming constructor explicitly supplies both nullable metadata fields;
++// model_dump_json(exclude_unset=True) therefore retains their nulls. A one-token
++// completed output can carry the prompt echo, delta and stop in one chunk.
++const recoveryNativeMetadataFrame = `{"id":"cmpl-native-source","object":"text_completion","created":1,"model":"m","choices":[{"index":0,"text":"a","logprobs":null,"finish_reason":"stop","stop_reason":null,"prompt_token_ids":[1,2],"token_ids":[11],"weight_versions":null}],"kv_transfer_params":null}`
++
++func runRecoveryNativeMetadataFrame(t *testing.T, frame string) (string, error) {
++	t.Helper()
++	var initialCalls, replacementCalls atomic.Int32
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		initialCalls.Add(1)
++		w.Header().Set("Content-Type", "text/event-stream")
++		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", frame)
++	}))
++	defer backend.Close()
++	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		replacementCalls.Add(1)
++		w.WriteHeader(http.StatusInternalServerError)
++	}))
++	defer replacement.Close()
++	registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}, {PodUID: "b", Endpoint: replacement.URL}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	writer := httptest.NewRecorder()
++	err = recoveryTestStep(t, registry, backend.URL).Execute(ctx, recoveryTestContext(writer))
++	if initialCalls.Load() != 1 || replacementCalls.Load() != 0 {
++		t.Fatalf("backend calls: initial=%d replacement=%d", initialCalls.Load(), replacementCalls.Load())
++	}
++	if registry.ActiveRequests() != 0 {
++		t.Fatal("request registration leaked")
++	}
++	return writer.Body.String(), err
++}
++
++func TestRecoveryNativeMetadataAbsentOrNull(t *testing.T) {
++	absent := strings.ReplaceAll(strings.ReplaceAll(recoveryNativeMetadataFrame, `,"kv_transfer_params":null`, ""), `,"weight_versions":null`, "")
++	cases := []struct{ name, frame string }{
++		{"absent", absent},
++		{"both-null-source-constructor", recoveryNativeMetadataFrame},
++		{"only-kv-null", strings.ReplaceAll(recoveryNativeMetadataFrame, `,"weight_versions":null`, "")},
++		{"only-weight-null", strings.ReplaceAll(recoveryNativeMetadataFrame, `,"kv_transfer_params":null`, "")},
++	}
++	var baseline string
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			output, err := runRecoveryNativeMetadataFrame(t, tc.frame)
++			if err != nil {
++				t.Fatalf("source-derived frame rejected: %v; output=%s", err, output)
++			}
++			if !strings.Contains(output, `"token_ids":[11]`) || !strings.Contains(output, `"text":"a"`) || !strings.Contains(output, `"completion_tokens":1`) || !strings.Contains(output, `"finish_reason":"stop"`) || strings.Count(output, "data: [DONE]") != 1 || strings.Contains(output, `"error"`) {
++				t.Fatalf("token/output semantics changed: %s", output)
++			}
++			if strings.Contains(output, "prompt_token_ids") || strings.Contains(output, "kv_transfer_params") || strings.Contains(output, "weight_versions") {
++				t.Fatalf("upstream-only metadata leaked: %s", output)
++			}
++			var first struct {
++				ID string `json:"id"`
++			}
++			line := strings.SplitN(output, "\n", 2)[0]
++			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &first); err != nil || !strings.HasPrefix(first.ID, "cmpl-") || first.ID == "cmpl-native-source" {
++				t.Fatalf("invalid coordinator logical ID: %q (%v)", first.ID, err)
++			}
++			normalized := strings.ReplaceAll(output, first.ID, "cmpl-logical")
++			if tc.name == "absent" {
++				baseline = normalized
++			} else if normalized != baseline {
++				t.Fatalf("null metadata changed client output:\n%s\nwant:\n%s", normalized, baseline)
++			}
++		})
++	}
++}
++
++func TestRecoveryNativeMetadataRejectsNonNull(t *testing.T) {
++	// Include every non-null JSON type, false/zero/empty values, and nonempty
++	// collections. Metadata support is absent/null only, not type validation.
++	values := []string{`{}`, `{"x":1}`, `[]`, `[1]`, `0`, `1`, `-1`, `0.5`, `""`, `"null"`, `true`, `false`}
++	for _, field := range []string{"kv_transfer_params", "weight_versions"} {
++		for _, value := range values {
++			t.Run(field+"="+value, func(t *testing.T) {
++				frame := strings.Replace(recoveryNativeMetadataFrame, `"`+field+`":null`, `"`+field+`":`+value, 1)
++				output, err := runRecoveryNativeMetadataFrame(t, frame)
++				if err == nil || strings.Contains(output, `"token_ids":[11]`) || strings.Contains(output, `"text":"a"`) || !strings.Contains(output, `"error"`) {
++					t.Fatalf("non-null metadata accepted or token emitted: err=%v output=%s", err, output)
++				}
++			})
++		}
++	}
++}
++
++func TestRecoveryNativeMetadataRejectsUnknownFields(t *testing.T) {
++	cases := []struct{ name, frame string }{
++		{"top-level", strings.Replace(recoveryNativeMetadataFrame, `"created":1`, `"created":1,"unrelated_metadata":null`, 1)},
++		{"choice", strings.Replace(recoveryNativeMetadataFrame, `"index":0`, `"index":0,"unrelated_metadata":null`, 1)},
++		{"weight-at-top-level", strings.Replace(recoveryNativeMetadataFrame, `"created":1`, `"created":1,"weight_versions":null`, 1)},
++		{"kv-at-choice", strings.Replace(recoveryNativeMetadataFrame, `"index":0`, `"index":0,"kv_transfer_params":null`, 1)},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			output, err := runRecoveryNativeMetadataFrame(t, tc.frame)
++			if err == nil || strings.Contains(output, `"token_ids":[11]`) || strings.Contains(output, `"text":"a"`) || !strings.Contains(output, `"error"`) {
++				t.Fatalf("unknown metadata accepted or token emitted: err=%v output=%s", err, output)
++			}
++		})
++	}
++}
+diff --git a/pkg/coordinator/steps/recovery_stall_config_test.go b/pkg/coordinator/steps/recovery_stall_config_test.go
+new file mode 100644
+index 00000000..3db04ff2
+--- /dev/null
++++ b/pkg/coordinator/steps/recovery_stall_config_test.go
+@@ -0,0 +1,38 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package steps
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// Long prompts on CPU workers (2026-11-28): prefill alone can exceed the default 10 s stall bound, so the
++// bound must be operator-configurable. Default unchanged; out-of-range values are rejected.
++func TestRecoveryAttemptStallConfigurable(t *testing.T) {
++	old := recoveryAttemptStall
++	t.Cleanup(func() { recoveryAttemptStall = old })
++	require.Equal(t, 10*time.Second, RecoveryAttemptStall())
++	require.NoError(t, SetRecoveryAttemptStall(120*time.Second))
++	require.Equal(t, 120*time.Second, RecoveryAttemptStall())
++	for _, bad := range []time.Duration{0, -time.Second, 999 * time.Millisecond, 10*time.Minute + time.Nanosecond} {
++		require.Error(t, SetRecoveryAttemptStall(bad), bad)
++	}
++	require.Equal(t, 120*time.Second, RecoveryAttemptStall(), "rejected values must not change the bound")
++}
+diff --git a/pkg/coordinator/steps/recovery_stall_test.go b/pkg/coordinator/steps/recovery_stall_test.go
+new file mode 100644
+index 00000000..7451c277
+--- /dev/null
++++ b/pkg/coordinator/steps/recovery_stall_test.go
+@@ -0,0 +1,159 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package steps
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
++	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
++	"github.com/stretchr/testify/require"
++)
++
++// Regression (2026-11-25, local Kind run 20261125T1802Z): a healthy worker streaming 20 tokens at
++// ~0.66 s/token was cut off by a fixed 10 s per-attempt deadline (attempt_timeout after 10 accepted
++// tokens) and failed over. The attempt bound must be a STALL bound: it re-arms on every accepted token.
++
++func withStall(t *testing.T, d time.Duration) {
++	t.Helper()
++	old := recoveryAttemptStall
++	recoveryAttemptStall = d
++	t.Cleanup(func() { recoveryAttemptStall = old })
++}
++
++func stallContext(w http.ResponseWriter, maxTokens int) *pipeline.RequestContext {
++	return &pipeline.RequestContext{
++		OriginalPath:   reqcommon.PathCompletions,
++		OriginalBody:   []byte(fmt.Sprintf(`{"model":"m","prompt":[1,2],"stream":true,"max_tokens":%d,"temperature":0}`, maxTokens)),
++		Stream:         true,
++		ResponseWriter: w,
++	}
++}
++
++func tokenFrame(i, n int) string {
++	finish, prompt := "null", ""
++	if i == 0 {
++		prompt = `,"prompt_token_ids":[1,2]`
++	}
++	if i == n-1 {
++		finish = `"length"`
++	}
++	return fmt.Sprintf("data: {\"choices\":[{\"index\":0,\"text\":\"t\",\"token_ids\":[%d]%s,\"finish_reason\":%s}]}\n\n", 100+i, prompt, finish)
++}
++
++func TestRecoverySlowHealthyStreamIsNotCutOff(t *testing.T) {
++	withStall(t, 300*time.Millisecond)
++	const n = 6 // 6 tokens x 150 ms = 900 ms total, 3x the stall bound, every gap well inside it
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		for i := 0; i < n; i++ {
++			time.Sleep(150 * time.Millisecond)
++			fmt.Fprint(w, tokenFrame(i, n))
++			w.(http.Flusher).Flush()
++		}
++		fmt.Fprint(w, "data: [DONE]\n\n")
++	}))
++	defer backend.Close()
++	var replacementCalls atomic.Int32
++	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { replacementCalls.Add(1); w.WriteHeader(500) }))
++	defer replacement.Close()
++	registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}, {PodUID: "b", Endpoint: replacement.URL}})
++	require.NoError(t, err)
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	registry.Audit, err = NewRecoveryAudit(path)
++	require.NoError(t, err)
++	defer registry.Audit.Close()
++	writer := httptest.NewRecorder()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	err = recoveryTestStep(t, registry, backend.URL).Execute(ctx, stallContext(writer, n))
++	require.NoError(t, err)
++	require.Zero(t, replacementCalls.Load(), "healthy slow stream must not fail over")
++	require.Contains(t, writer.Body.String(), "data: [DONE]")
++	for _, e := range auditEvents(t, path) {
++		require.NotEqual(t, "attempt_failed", e.Event, "unexpected attempt_failed: %+v", e)
++	}
++}
++
++func TestRecoveryStalledStreamTimesOutAndFailsOver(t *testing.T) {
++	withStall(t, 200*time.Millisecond)
++	release := make(chan struct{})
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		fmt.Fprint(w, tokenFrame(0, 4))
++		w.(http.Flusher).Flush()
++		select { // then stall
++		case <-release:
++		case <-r.Context().Done():
++		}
++	}))
++	defer backend.Close()
++	defer close(release) // LIFO: release the handler before backend.Close waits for it
++	var replacementCalls atomic.Int32
++	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { replacementCalls.Add(1); w.WriteHeader(500) }))
++	defer replacement.Close()
++	registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}, {PodUID: "b", Endpoint: replacement.URL}})
++	require.NoError(t, err)
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	registry.Audit, err = NewRecoveryAudit(path)
++	require.NoError(t, err)
++	defer registry.Audit.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	start := time.Now()
++	_ = recoveryTestStep(t, registry, backend.URL).Execute(ctx, stallContext(httptest.NewRecorder(), 4))
++	require.Less(t, time.Since(start), 2*time.Second, "stall must be detected near the stall bound")
++	require.Equal(t, int32(1), replacementCalls.Load(), "stalled attempt must fail over exactly once")
++	var reasons []string
++	for _, e := range auditEvents(t, path) {
++		if e.Event == "attempt_failed" {
++			reasons = append(reasons, e.Reason)
++		}
++	}
++	require.Contains(t, reasons, "attempt_timeout")
++}
++
++func TestRecoveryStallBeforeHeadersTimesOut(t *testing.T) {
++	withStall(t, 200*time.Millisecond)
++	release := make(chan struct{})
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		select { // never send headers
++		case <-release:
++		case <-r.Context().Done():
++		}
++	}))
++	defer backend.Close()
++	defer close(release) // LIFO: release the handler before backend.Close waits for it
++	var replacementCalls atomic.Int32
++	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { replacementCalls.Add(1); w.WriteHeader(500) }))
++	defer replacement.Close()
++	registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}, {PodUID: "b", Endpoint: replacement.URL}})
++	require.NoError(t, err)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	start := time.Now()
++	_ = recoveryTestStep(t, registry, backend.URL).Execute(ctx, stallContext(httptest.NewRecorder(), 4))
++	require.Less(t, time.Since(start), 2*time.Second)
++	require.Equal(t, int32(1), replacementCalls.Load())
++}
+diff --git a/pkg/coordinator/steps/recovery_write_test.go b/pkg/coordinator/steps/recovery_write_test.go
+new file mode 100644
+index 00000000..5d8daad0
+--- /dev/null
++++ b/pkg/coordinator/steps/recovery_write_test.go
+@@ -0,0 +1,108 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package steps
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
++)
++
++type recoveryFaultWriter struct {
++	header    http.Header
++	mode      string
++	writes    int
++	flushes   int
++	attempted []byte
++}
++
++func (w *recoveryFaultWriter) Header() http.Header { return w.header }
++func (w *recoveryFaultWriter) WriteHeader(int)     {}
++func (w *recoveryFaultWriter) Write(data []byte) (int, error) {
++	w.writes++
++	w.attempted = append(w.attempted, data...)
++	switch w.mode {
++	case "short-write":
++		return len(data) / 2, nil
++	case "write-error":
++		return len(data) / 2, errors.New("ambiguous client write")
++	default:
++		return len(data), nil
++	}
++}
++func (w *recoveryFaultWriter) FlushError() error {
++	w.flushes++
++	return errors.New("ambiguous client flush")
++}
++
++func TestRecoveryAmbiguousClientWriteStopsWithoutRetry(t *testing.T) {
++	for _, mode := range []string{"short-write", "write-error", "flush-error"} {
++		t.Run(mode, func(t *testing.T) {
++			var initialCalls, replacementCalls atomic.Int32
++			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				initialCalls.Add(1)
++				w.Header().Set("Content-Type", "text/event-stream")
++				// Pinned vLLM 5df63a7203cdb9328d824a27b682e77c7b9928be
++				// completion protocol: prompt IDs belong to the first choice.
++				fmt.Fprint(w, "data: {\"id\":\"source\",\"object\":\"text_completion\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"text\":\"a\",\"token_ids\":[11],\"prompt_token_ids\":[1,2],\"logprobs\":null,\"finish_reason\":null,\"stop_reason\":null}]}\n\n")
++			}))
++			defer backend.Close()
++			replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				replacementCalls.Add(1)
++				w.WriteHeader(http.StatusInternalServerError)
++			}))
++			defer replacement.Close()
++			registry, err := NewRecoveryRegistry([]RecoveryWorker{{PodUID: "a", Endpoint: backend.URL}, {PodUID: "b", Endpoint: replacement.URL}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			step := recoveryTestStep(t, registry, backend.URL)
++			writer := &recoveryFaultWriter{header: make(http.Header), mode: mode}
++			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++			defer cancel()
++			err = step.Execute(ctx, recoveryTestContext(writer))
++			var streamed *pipeline.UpstreamStreamedError
++			if !errors.As(err, &streamed) || streamed.StatusCode != 502 {
++				t.Fatalf("Execute error = %v, want streamed 502", err)
++			}
++			if initialCalls.Load() != 1 || replacementCalls.Load() != 0 {
++				t.Fatalf("backend calls: initial=%d replacement=%d", initialCalls.Load(), replacementCalls.Load())
++			}
++			if writer.writes != 1 || !strings.Contains(string(writer.attempted), `"text":"a"`) || strings.Contains(string(writer.attempted), `"error"`) || strings.Contains(string(writer.attempted), "[DONE]") {
++				t.Fatalf("ambiguous write followed by terminal write or invalid first frame: writes=%d attempted=%s", writer.writes, writer.attempted)
++			}
++			wantFlushes := 0
++			if mode == "flush-error" {
++				wantFlushes = 1
++			}
++			if writer.flushes != wantFlushes {
++				t.Fatalf("flushes=%d, want %d", writer.flushes, wantFlushes)
++			}
++			if got := registry.ActiveRequests(); got != 0 {
++				t.Fatalf("ActiveRequests=%d, want 0", got)
++			}
++		})
++	}
++}

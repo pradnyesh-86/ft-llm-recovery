@@ -1,0 +1,23 @@
+# local configuration and secrets
+.env
+*.pem
+*.key
+.aws/
+kubeconfig
+
+# generated
+build/
+results/
+models/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.log
+*.part
+
+# editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
